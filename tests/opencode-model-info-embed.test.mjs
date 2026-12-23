@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const root = path.join(import.meta.dirname, "..");
 
 function loadEntry() {
-  const source = fs.readFileSync(path.join(root, "plugins/local-model-info/gui/init.js"), "utf8");
+  const source = fs.readFileSync(path.join(root, "gui/init.js"), "utf8");
   let setup;
   const plugin = { defineWindow(fn) { setup = fn; return { current: true }; } };
   const ui = new Proxy({}, { get: (_target, name) => (...args) => ({ kind: name, args }) });
@@ -21,7 +21,7 @@ function loadEntry() {
     console,
     setTimeout,
     clearTimeout,
-  }, { filename: path.join(root, "plugins/local-model-info/gui/init.js") });
+  }, { filename: path.join(root, "gui/init.js") });
   return setup;
 }
 
