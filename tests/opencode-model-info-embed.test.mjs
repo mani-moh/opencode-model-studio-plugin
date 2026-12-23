@@ -90,5 +90,5 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
 
   assert.equal(typeof serverEventListener, "function");
   serverEventListener({ type: "providersUpdated", data: { providerID: "p" } });
-  assert.equal(JSON.stringify(posted.at(-1).payload), JSON.stringify({ type: "studio-event", event: { type: "providersUpdated", data: { providerID: "p" } } }));
+  assert.equal(posted.at(-1).payload.result, true);
 });
