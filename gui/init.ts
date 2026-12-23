@@ -156,6 +156,7 @@ export default plugin.defineWindow((ctx) => {
   const Layout = safeService(ctx, "Layout");
   const Models = safeService(ctx, "Models");
   const Sessions = safeService(ctx, "Sessions");
+  const Servers = safeService(ctx, "Servers");
   const Composer = safeService(ctx, "Composer");
   const Server = safeService(ctx, "Server");
   const Embeds = safeService(ctx, "Embeds");
@@ -234,7 +235,7 @@ export default plugin.defineWindow((ctx) => {
     return {
       sessionId,
       directory,
-      serverId: session?.serverId || "opencode",
+      serverId: Servers?.Current?.() || session?.serverId || "opencode",
       model: model
         ? { providerID: model.providerId, modelID: model.modelId, name: model.name, ...(model.variant ? { variant: model.variant } : {}) }
         : session?.modelId
@@ -280,11 +281,18 @@ export default plugin.defineWindow((ctx) => {
       } else if (method === "rpc") {
         if (!Server?.RpcAsync) throw new Error("The Model Studio server plugin is unavailable.");
         const input = message.input || {};
-        const response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, {
+        const requestOptions = {
           directory: input.directory || directoryFor(),
           ...(input.server ? { server: String(input.server) } : {}),
           timeout: 300,
-        });
+        };
+        let response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, requestOptions);
+        if (!response?.ok && response.status === 400 && input.server) {
+          response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, {
+            directory: input.directory || directoryFor(),
+            timeout: 300,
+          });
+        }
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
         result = response.json ?? response;
       } else {
