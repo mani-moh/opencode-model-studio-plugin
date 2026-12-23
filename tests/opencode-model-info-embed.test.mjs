@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const root = path.join(import.meta.dirname, "..");
 
 function loadEntry() {
-  const source = fs.readFileSync(path.join(root, "gui/init.js"), "utf8");
+  const source = fs.readFileSync(path.join(root, "plugins/local-model-info/gui/init.js"), "utf8");
   let setup;
   const plugin = { defineWindow(fn) { setup = fn; return { current: true }; } };
   const ui = new Proxy({}, { get: (_target, name) => (...args) => ({ kind: name, args }) });
@@ -21,7 +21,7 @@ function loadEntry() {
     console,
     setTimeout,
     clearTimeout,
-  }, { filename: path.join(root, "gui/init.js") });
+  }, { filename: path.join(root, "plugins/local-model-info/gui/init.js") });
   return setup;
 }
 
@@ -53,7 +53,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
         Message: { Connect(listener) { messageListener = listener; return { Disconnect() {} }; } },
       };
       if (name === "Server") return {
-        RpcAsync: async (_id, method, input) => { rpcCalls.push({ method, input }); return { ok: true, json: { ok: true, method } }; },
+        RpcAsync: async (_id, method, input, options) => { rpcCalls.push({ method, input, options }); return { ok: true, json: { ok: true, method } }; },
         OnEvent: () => ({ Connect(listener) { serverEventListener = listener; } }),
       };
       if (name === "Sessions") return { Get: (id) => id === "s" ? session : null, Routed: () => session, RoutedChanged: { Connect() {} } };
@@ -79,9 +79,9 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   assert.equal(second.kind, "embed", "the full Studio surface should mount inside the native panel");
   assert.match(posted.find((item) => item.kind === "created").options.html, /__MODEL_STUDIO_HOST__/);
 
-  await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace" } });
+  await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(rpcCalls, [{ method: "providersList", input: {} }]);
+  assert.equal(JSON.stringify(rpcCalls), JSON.stringify([{ method: "providersList", input: {}, options: { directory: "/workspace", server: "server", timeout: 300 } }]));
   assert.equal(JSON.stringify(posted.at(-1).payload), JSON.stringify({ type: "studio-response", id: "r1", result: { ok: true, method: "providersList" } }));
 
   await messageListener("embed-1", { type: "studio-request", id: "r2", method: "setModel", input: { providerID: "q", modelID: "other" } });

@@ -167,7 +167,12 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
         rpc() {
           return new Proxy({}, {
             get: (_target, method: string) => async (input: any = {}) => {
-              const result = await io.request("rpc", { method, input: method === "catalog" ? { ...input, compact: true } : input, directory: host.directory });
+              const result = await io.request("rpc", {
+                method,
+                input: method === "catalog" ? { ...input, compact: true } : input,
+                directory: host.directory,
+                server: host.serverId,
+              });
               return method === "catalog" && result?.compact === 1 ? decodeCompactCatalog(result) : result;
             },
           });

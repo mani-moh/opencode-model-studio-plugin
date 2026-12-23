@@ -280,7 +280,11 @@ export default plugin.defineWindow((ctx) => {
       } else if (method === "rpc") {
         if (!Server?.RpcAsync) throw new Error("The Model Studio server plugin is unavailable.");
         const input = message.input || {};
-        const response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, { directory: input.directory || directoryFor(), timeout: 300 });
+        const response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, {
+          directory: input.directory || directoryFor(),
+          ...(input.server ? { server: String(input.server) } : {}),
+          timeout: 300,
+        });
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
         result = response.json ?? response;
       } else {
