@@ -45,6 +45,11 @@ type Provider = {
 const RPC_ID = "local-model-info";
 const MAX_SEARCH_RESULTS = 20_000;
 const METHODS = ["both", "dubias", "ccfp", "style"] as const;
+// OpenCode Desktop 2.6.7's isolated embed transport does not deliver
+// window.opencode.postMessage from the active remote-server setup. Keep the
+// native Rune panel as the reliable primary surface until that host transport
+// is fixed; it calls Server.RequestAsync directly.
+const USE_EMBED = false;
 
 function safeService(ctx: any, name: string): any | null {
   try {
@@ -1364,7 +1369,7 @@ export default plugin.defineWindow((ctx) => {
     mobile: { title: "Model Studio", order: 40, kind: "tab", icon: "server" },
     render: (view: any, props: any) => {
       const directory = directoryFor(props);
-      if (Embeds?.Available?.()) {
+      if (USE_EMBED && Embeds?.Available?.()) {
         ensureEmbed(directory, String(props?.sessionId || Sessions?.Routed?.()?.id || ""));
         const embedError = embedFailure();
         if (embedID && embedDirectory === directory && !embedError) return ui.embed({ embed: embedID, radius: 8 });

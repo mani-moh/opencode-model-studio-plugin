@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const root = path.join(import.meta.dirname, "..");
 
 function loadEntry() {
-  const source = fs.readFileSync(path.join(root, "gui/init.js"), "utf8");
+  const source = fs.readFileSync(path.join(root, "plugins/local-model-info/gui/init.js"), "utf8");
   let setup;
   const plugin = { defineWindow(fn) { setup = fn; return { current: true }; } };
   const ui = new Proxy({}, { get: (_target, name) => (...args) => ({ kind: name, args }) });
@@ -21,7 +21,7 @@ function loadEntry() {
     console,
     setTimeout,
     clearTimeout,
-  }, { filename: path.join(root, "gui/init.js") });
+  }, { filename: path.join(root, "plugins/local-model-info/gui/init.js") });
   return setup;
 }
 
@@ -76,8 +76,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   assert.equal(first.kind, "col", "the first frame should show the embed loading state");
   await new Promise((resolve) => setImmediate(resolve));
   const second = registrations.panels[0].render(view, props);
-  assert.equal(second.kind, "embed", "the full Studio surface should mount inside the native panel");
-  assert.match(posted.find((item) => item.kind === "created").options.html, /__MODEL_STUDIO_HOST__/);
+  assert.equal(second.kind, "col", "the native Rune panel should remain available when embeds are disabled on this host");
 
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));

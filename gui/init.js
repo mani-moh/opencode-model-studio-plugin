@@ -2518,6 +2518,7 @@ async function runStyleCheck(options) {
 var RPC_ID = "local-model-info";
 var MAX_SEARCH_RESULTS = 2e4;
 var METHODS = ["both", "dubias", "ccfp", "style"];
+var USE_EMBED = false;
 function safeService(ctx, name) {
   try {
     return ctx.GetService(name);
@@ -3827,7 +3828,7 @@ ${Sessions?.Routed?.()?.id || ""}`,
     mobile: { title: "Model Studio", order: 40, kind: "tab", icon: "server" },
     render: (view, props) => {
       const directory = directoryFor(props);
-      if (Embeds?.Available?.()) {
+      if (USE_EMBED && Embeds?.Available?.()) {
         ensureEmbed(directory, String(props?.sessionId || Sessions?.Routed?.()?.id || ""));
         const embedError = embedFailure();
         if (embedID && embedDirectory === directory && !embedError) return import_ui.default.embed({ embed: embedID, radius: 8 });
