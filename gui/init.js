@@ -2695,7 +2695,7 @@ var init_default = import_plugin.default.defineWindow((ctx) => {
   };
   async function serverRpcCall(method, input, options) {
     if (Server?.RequestAsync) {
-      return Server.RequestAsync("POST", `/api/rpc/${RPC_ID}/${encodeURIComponent(method)}`, input, options);
+      return Server.RequestAsync("POST", `/api/rpc/${RPC_ID}/${encodeURIComponent(method)}`, { input }, options);
     }
     if (Server?.RpcAsync) return Server.RpcAsync(RPC_ID, method, input, options);
     throw new Error("The Model Studio server service is unavailable.");

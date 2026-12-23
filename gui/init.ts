@@ -231,7 +231,7 @@ export default plugin.defineWindow((ctx) => {
 
   async function serverRpcCall(method: string, input: AnyRecord, options: AnyRecord): Promise<any> {
     if (Server?.RequestAsync) {
-      return Server.RequestAsync("POST", `/api/rpc/${RPC_ID}/${encodeURIComponent(method)}`, input, options);
+      return Server.RequestAsync("POST", `/api/rpc/${RPC_ID}/${encodeURIComponent(method)}`, { input }, options);
     }
     if (Server?.RpcAsync) return Server.RpcAsync(RPC_ID, method, input, options);
     throw new Error("The Model Studio server service is unavailable.");
