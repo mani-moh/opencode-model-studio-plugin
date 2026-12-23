@@ -2693,6 +2693,13 @@ var init_default = import_plugin.default.defineWindow((ctx) => {
     } catch {
     }
   };
+  async function serverRpcCall(method, input, options) {
+    if (Server?.RequestAsync) {
+      return Server.RequestAsync("POST", `/api/rpc/${RPC_ID}/${encodeURIComponent(method)}`, input, options);
+    }
+    if (Server?.RpcAsync) return Server.RpcAsync(RPC_ID, method, input, options);
+    throw new Error("The Model Studio server service is unavailable.");
+  }
   function currentHostState(directory, sessionId) {
     const session = Sessions?.Get?.(sessionId) || Sessions?.Routed?.();
     const model = Composer?.Model?.();
@@ -2744,16 +2751,16 @@ var init_default = import_plugin.default.defineWindow((ctx) => {
           destructive: Boolean(message.input?.destructive)
         });
       } else if (method === "rpc") {
-        if (!Server?.RpcAsync) throw new Error("The Model Studio server plugin is unavailable.");
+        if (!Server?.RpcAsync && !Server?.RequestAsync) throw new Error("The Model Studio server plugin is unavailable.");
         const input = message.input || {};
         const requestOptions = {
           directory: input.directory || directoryFor(),
           ...input.server ? { server: String(input.server) } : {},
           timeout: 300
         };
-        let response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, requestOptions);
+        let response = await serverRpcCall(String(input.method), input.input || {}, requestOptions);
         if (!response?.ok && response.status === 400 && input.server) {
-          response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, {
+          response = await serverRpcCall(String(input.method), input.input || {}, {
             directory: input.directory || directoryFor(),
             timeout: 300
           });
@@ -2825,8 +2832,8 @@ var init_default = import_plugin.default.defineWindow((ctx) => {
     changed.Fire();
   }
   async function rpc(method, input, directory) {
-    if (!Server?.RpcAsync) throw new Error("The Model Studio server plugin is not available. Build and enable the server plugin first.");
-    const response = await Server.RpcAsync(RPC_ID, method, input, { directory, timeout: 300 });
+    if (!Server?.RpcAsync && !Server?.RequestAsync) throw new Error("The Model Studio server plugin is not available. Build and enable the server plugin first.");
+    const response = await serverRpcCall(method, input, { directory, timeout: 300 });
     if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${method}' failed.`);
     const body = response?.json ?? response;
     if (body?.output && typeof body.output === "object") return body.output;

@@ -229,6 +229,14 @@ export default plugin.defineWindow((ctx) => {
     try { ctx.GetService("Toast")?.Show?.({ title, description, variant }); } catch {}
   };
 
+  async function serverRpcCall(method: string, input: AnyRecord, options: AnyRecord): Promise<any> {
+    if (Server?.RequestAsync) {
+      return Server.RequestAsync("POST", `/api/rpc/${RPC_ID}/${encodeURIComponent(method)}`, input, options);
+    }
+    if (Server?.RpcAsync) return Server.RpcAsync(RPC_ID, method, input, options);
+    throw new Error("The Model Studio server service is unavailable.");
+  }
+
   function currentHostState(directory: string, sessionId: string): AnyRecord {
     const session = Sessions?.Get?.(sessionId) || Sessions?.Routed?.();
     const model = Composer?.Model?.();
@@ -279,16 +287,16 @@ export default plugin.defineWindow((ctx) => {
           destructive: Boolean(message.input?.destructive),
         });
       } else if (method === "rpc") {
-        if (!Server?.RpcAsync) throw new Error("The Model Studio server plugin is unavailable.");
+        if (!Server?.RpcAsync && !Server?.RequestAsync) throw new Error("The Model Studio server plugin is unavailable.");
         const input = message.input || {};
         const requestOptions = {
           directory: input.directory || directoryFor(),
           ...(input.server ? { server: String(input.server) } : {}),
           timeout: 300,
         };
-        let response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, requestOptions);
+        let response = await serverRpcCall(String(input.method), input.input || {}, requestOptions);
         if (!response?.ok && response.status === 400 && input.server) {
-          response = await Server.RpcAsync("local-model-info", String(input.method), input.input || {}, {
+          response = await serverRpcCall(String(input.method), input.input || {}, {
             directory: input.directory || directoryFor(),
             timeout: 300,
           });
@@ -354,8 +362,8 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function rpc(method: string, input: AnyRecord, directory: string): Promise<any> {
-    if (!Server?.RpcAsync) throw new Error("The Model Studio server plugin is not available. Build and enable the server plugin first.");
-    const response = await Server.RpcAsync(RPC_ID, method, input, { directory, timeout: 300 });
+    if (!Server?.RpcAsync && !Server?.RequestAsync) throw new Error("The Model Studio server plugin is not available. Build and enable the server plugin first.");
+    const response = await serverRpcCall(method, input, { directory, timeout: 300 });
     if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${method}' failed.`);
     // Rune returns a ServerResponse whose decoded body is in `json`. A few
     // host builds return the decoded value directly, so accept both shapes.
