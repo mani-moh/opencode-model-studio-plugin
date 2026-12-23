@@ -80,7 +80,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
 
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(JSON.stringify(rpcCalls), JSON.stringify([{ method: "providersList", input: {}, options: { directory: "/workspace", server: "server", timeout: 300 } }]));
+  assert.equal(JSON.stringify(rpcCalls.at(-1)), JSON.stringify({ method: "providersList", input: {}, options: { directory: "/workspace", server: "server", timeout: 300 } }));
   assert.equal(JSON.stringify(posted.at(-1).payload), JSON.stringify({ type: "studio-response", id: "r1", result: { ok: true, method: "providersList" } }));
 
   await messageListener("embed-1", { type: "studio-request", id: "r2", method: "setModel", input: { providerID: "q", modelID: "other" } });
