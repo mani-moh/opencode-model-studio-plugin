@@ -103,12 +103,14 @@ function bridge() {
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
       post({ type: "studio-request", id, method, input });
+      // Catalog/provider RPC can take well over 15s on a cold server cache
+      // (thousands of models); a short timeout made the embed show 0 models.
       window.setTimeout(() => {
         const item = pending.get(id);
         if (!item) return;
         pending.delete(id);
         item.reject(new Error(`OpenCode request '${method}' timed out.`));
-      }, 15_000);
+      }, method === "rpc" ? 180_000 : 15_000);
     });
   }
 

@@ -372,7 +372,10 @@ module.exports = plugin.defineWindow((ctx) => {
           });
         }
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
-        result = response.json ?? response;
+        // HTTP RPC wraps the handler result in { output: ... }; the embed
+        // expects the handler result itself (same unwrap as native rpc()).
+        const body = response.json ?? response;
+        result = body?.output && typeof body.output === "object" ? body.output : body;
       } else {
         throw new Error(`Unknown Model Studio bridge request '${String(method)}'.`);
       }
