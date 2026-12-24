@@ -76,7 +76,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   assert.equal(first.kind, "col", "the first frame should show the embed loading state");
   await new Promise((resolve) => setImmediate(resolve));
   const second = registrations.panels[0].render(view, props);
-  assert.equal(second.kind, "col", "the native Rune panel should remain available when embeds are disabled on this host");
+  assert.equal(second.kind, "embed", "the embedded Studio should render when the host exposes embeds");
 
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));
@@ -90,5 +90,5 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
 
   assert.equal(typeof serverEventListener, "function");
   serverEventListener({ type: "providersUpdated", data: { providerID: "p" } });
-  assert.equal(posted.at(-1).payload.result, true);
+  assert.equal(posted.at(-1).payload.type, "studio-event");
 });

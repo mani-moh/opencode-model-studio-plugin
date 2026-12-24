@@ -1,11 +1,15 @@
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import { EMBED_SCRIPT } from "./embed.js";
+import { DEFAULT_BENCHMARK, buildAAIndex, matchAnalysis, metrics, modelRef, toCSV } from "../src/shared/explorer.js";
 import { extractFailureReason, runVerificationCheck } from "../src/gui/services/detector.js";
 import { runCcfpCheck } from "../src/gui/services/ccfpDetector.js";
 import { runStyleCheck } from "../src/gui/services/styleDetector.js";
 
 /*! plugin.defineWindow( ctx.AddCommand( ctx.AddComposerPill( scrollY: true */
+// Host contract: module.exports must BE the defineWindow result (verify_module_half
+// reads __half directly off the module value; there is no .default unwrap).
+declare const module: { exports: unknown };
 
 type AnyRecord = Record<string, any>;
 
@@ -19,6 +23,7 @@ type CatalogModel = {
   capabilities?: { tools?: boolean; reasoning?: boolean; image?: boolean };
   variants?: string[];
   metadata?: AnyRecord | null;
+  analysis?: AnyRecord | null;
   /** Lowercase searchable identity cached once when the catalog is normalized. */
   searchText?: string;
 };
@@ -45,11 +50,37 @@ type Provider = {
 const RPC_ID = "local-model-info";
 const MAX_SEARCH_RESULTS = 20_000;
 const METHODS = ["both", "dubias", "ccfp", "style"] as const;
-// OpenCode Desktop 2.6.7's isolated embed transport does not deliver
-// window.opencode.postMessage from the active remote-server setup. Keep the
-// native Rune panel as the reliable primary surface until that host transport
-// is fixed; it calls Server.RequestAsync directly.
-const USE_EMBED = false;
+// Prefer the richer embedded surface when the Desktop host exposes embeds.
+// The native Rune panel below remains the fallback for hosts without support.
+const USE_EMBED = true;
+
+// Rune VM has no Intl; toLocaleString/localeCompare are not guaranteed there.
+function fmtInt(value: number): string {
+  const neg = value < 0;
+  const digits = String(Math.round(Math.abs(value)));
+  let out = "";
+  for (let i = 0; i < digits.length; i++) {
+    if (i > 0 && (digits.length - i) % 3 === 0) out += ",";
+    out += digits[i];
+  }
+  return (neg ? "-" : "") + out;
+}
+function fmtNum(value: number, maxFrac = 4): string {
+  if (Number.isInteger(value)) return fmtInt(value);
+  const fixed = value.toFixed(maxFrac).replace(/0+$/, "").replace(/\.$/, "");
+  const [int, frac] = fixed.split(".");
+  return fmtInt(Number(int)) + (frac ? "." + frac : "");
+}
+function cmpStr(a: string, b: string): number {
+  const al = String(a).toLowerCase();
+  const bl = String(b).toLowerCase();
+  return al < bl ? -1 : al > bl ? 1 : 0;
+}
+function fmtDate(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 function safeService(ctx: any, name: string): any | null {
   try {
@@ -60,12 +91,12 @@ function safeService(ctx: any, name: string): any | null {
 }
 
 function displayNumber(value: unknown): string {
-  return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString() : "—";
+  return typeof value === "number" && Number.isFinite(value) ? fmtInt(value) : "—";
 }
 
 function displayPrice(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value)
-    ? `$${value.toLocaleString(undefined, { maximumFractionDigits: 4 })}`
+    ? `$${fmtNum(value)}`
     : "—";
 }
 
@@ -157,7 +188,7 @@ function errorText(error: unknown): string {
   return typeof error === "string" ? error : "The request failed.";
 }
 
-export default plugin.defineWindow((ctx) => {
+module.exports = plugin.defineWindow((ctx) => {
   const Layout = safeService(ctx, "Layout");
   const Models = safeService(ctx, "Models");
   const Sessions = safeService(ctx, "Sessions");
@@ -168,6 +199,9 @@ export default plugin.defineWindow((ctx) => {
   const Dialog = safeService(ctx, "Dialog");
   const changed = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : { Fire() {}, Version: () => 0 };
   const searchEditor = ctx.CreateEditor("");
+  const maxInputEditor = ctx.CreateEditor("");
+  const maxOutputEditor = ctx.CreateEditor("");
+  const minContextEditor = ctx.CreateEditor("");
   const providerSearchEditor = ctx.CreateEditor("");
   const providerIdEditor = ctx.CreateEditor("");
   const providerNameEditor = ctx.CreateEditor("");
@@ -182,6 +216,17 @@ export default plugin.defineWindow((ctx) => {
   let modelProviderFilter = "";
   let modelCapabilityFilter = "all";
   let modelSort = "name";
+  let modelQuickView = "all";
+  let modelMaxInput = "";
+  let modelMaxOutput = "";
+  let modelMinContext = "";
+  let focusedModelRef = "";
+  let favoriteRefs = new Set<string>();
+  let comparedRefs = new Set<string>();
+  let recentRefs: string[] = [];
+  let quickTestRef = "";
+  let quickTestMessage = "";
+  let modelRowActionVersion = 0;
   let providerScope = "global";
   let providerMode = "auto";
   let selectedProvider = "";
@@ -189,6 +234,7 @@ export default plugin.defineWindow((ctx) => {
   let hostCatalogVersion = 0;
   let normalizedCatalogKey = "";
   let normalizedCatalog: CatalogModel[] = [];
+  let normalizedCatalogNameSorted: CatalogModel[] = [];
   let normalizedCatalogIndex = new Map<string, CatalogModel>();
   let filteredCatalogKey = "";
   let filteredCatalog: CatalogModel[] = [];
@@ -205,12 +251,27 @@ export default plugin.defineWindow((ctx) => {
   let embedDirectory = "";
   let embedCreating = false;
   const nativeRuntime = typeof ctx.CreateSignal === "function";
+  const preferenceKey = (name: string) => `local-model-info:native:${name}:${Servers?.Current?.() || "default"}`;
+  const readPreference = (name: string, fallback: any): any => {
+    try {
+      const value = JSON.parse(globalThis.localStorage?.getItem(preferenceKey(name)) || "null");
+      return value ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const writePreference = (name: string, value: any): void => {
+    try { globalThis.localStorage?.setItem(preferenceKey(name), JSON.stringify(value)); } catch { /* storage is optional */ }
+  };
+  favoriteRefs = new Set(Array.isArray(readPreference("favorites", [])) ? readPreference("favorites", []).filter((value: unknown): value is string => typeof value === "string") : []);
+  recentRefs = Array.isArray(readPreference("recent", [])) ? readPreference("recent", []).filter((value: unknown): value is string => typeof value === "string").slice(0, 20) : [];
   let state: AnyRecord = {
     catalog: null,
     analysis: null,
     providers: null,
     settings: null,
     verifications: {},
+    verificationsLoaded: false,
     loading: false,
     providersLoading: false,
     analysisLoading: false,
@@ -240,6 +301,10 @@ export default plugin.defineWindow((ctx) => {
     }
     if (Server?.RpcAsync) return Server.RpcAsync(RPC_ID, method, input, options);
     throw new Error("The Model Studio server service is unavailable.");
+  }
+
+  function serverAvailable(): boolean {
+    return Boolean(Server?.RpcAsync || Server?.RequestAsync);
   }
 
   function currentHostState(directory: string, sessionId: string): AnyRecord {
@@ -390,12 +455,25 @@ export default plugin.defineWindow((ctx) => {
     const remoteRows = Array.isArray(state.catalog?.models) ? state.catalog.models : null;
     const hostRows = remoteRows ? null : typeof Models?.List === "function" ? Models.List() : [];
     const key = remoteRows
-      ? `rpc:${state.catalogVersion}`
+      ? `rpc:${state.catalogVersion}:aa:${state.analysisVersion}`
       : `host:${hostCatalogVersion}:${Array.isArray(hostRows) ? hostRows.length : 0}`;
     if (key === normalizedCatalogKey) return normalizedCatalog;
     const rows = remoteRows ?? hostRows;
     normalizedCatalog = Array.isArray(rows) ? rows.map(normalizeModel).filter(Boolean) as CatalogModel[] : [];
+    const analysisRows = Array.isArray(state.analysis?.models) ? state.analysis.models : [];
+    if (analysisRows.length && normalizedCatalog.length) {
+      const index = buildAAIndex(analysisRows as any);
+      normalizedCatalog = normalizedCatalog.map((model) => {
+        try {
+          const match = matchAnalysis(model as any, analysisRows as any, index);
+          return match ? { ...model, analysis: match.record } : model;
+        } catch {
+          return model;
+        }
+      });
+    }
     normalizedCatalogIndex = new Map(normalizedCatalog.map((model) => [`${model.providerID}\0${model.id}`, model]));
+    normalizedCatalogNameSorted = [...normalizedCatalog].sort((a, b) => cmpStr(a.name || a.id, b.name || b.id));
     normalizedCatalogKey = key;
     filteredCatalogKey = "";
     return normalizedCatalog;
@@ -408,51 +486,61 @@ export default plugin.defineWindow((ctx) => {
 
   function filteredModels(query: string): CatalogModel[] {
     const normalizedQuery = query.toLowerCase();
-    const key = `${normalizedCatalogKey}:${normalizedQuery}:${modelProviderFilter}:${modelCapabilityFilter}:${modelSort}`;
+    const key = `${normalizedCatalogKey}:${normalizedQuery}:${modelProviderFilter}:${modelCapabilityFilter}:${modelSort}:${modelQuickView}:${modelMaxInput}:${modelMaxOutput}:${modelMinContext}:${favoriteRefs.size}:${comparedRefs.size}:${recentRefs.join(",")}:${state.verificationVersion}`;
     if (key === filteredCatalogKey) return filteredCatalog;
     const models = catalogModels();
-    if (!normalizedQuery) {
-      filteredCatalog = models.length > MAX_SEARCH_RESULTS ? models.slice(0, MAX_SEARCH_RESULTS) : models;
-    } else {
-      filteredCatalog = [];
-      for (const model of models) {
-        const text = model.searchText ?? `${model.name || ""} ${model.id} ${model.provider || ""} ${model.providerID}`.toLowerCase();
-        const matchesProvider = !modelProviderFilter || model.providerID === modelProviderFilter;
-        const matchesCapability = modelCapabilityFilter === "all" ||
-          (modelCapabilityFilter === "reasoning" && model.capabilities?.reasoning) ||
-          (modelCapabilityFilter === "tools" && model.capabilities?.tools) ||
-          (modelCapabilityFilter === "image" && model.capabilities?.image);
-        if (text.includes(normalizedQuery) && matchesProvider && matchesCapability) {
-          filteredCatalog.push(model);
-          if (filteredCatalog.length >= MAX_SEARCH_RESULTS) break;
-        }
+    const orderedModels = modelSort === "name" ? normalizedCatalogNameSorted : models;
+    const recentIndex = new Map(recentRefs.map((ref, index) => [ref, index]));
+    const maxInput = Number(modelMaxInput);
+    const maxOutput = Number(modelMaxOutput);
+    const minContext = Number(modelMinContext);
+    filteredCatalog = [];
+    for (const model of orderedModels) {
+      const ref = modelRef(model);
+      const text = model.searchText ?? `${model.name || ""} ${model.id} ${model.provider || ""} ${model.providerID}`.toLowerCase();
+      const record = state.verifications?.[ref];
+      const free = model.price?.input === 0 && model.price?.output === 0;
+      const verified = Boolean(record?.label && Number.isFinite(record?.probability));
+      const suspect = record?.mismatch === "mismatch" || record?.decision === "failed" || record?.decision === "not_model";
+      const matchesQuickView = modelQuickView === "all" ||
+        (modelQuickView === "favorites" && favoriteRefs.has(ref)) ||
+        (modelQuickView === "free" && free) ||
+        (modelQuickView === "verified" && verified) ||
+        (modelQuickView === "suspect" && suspect) ||
+        (modelQuickView === "compared" && comparedRefs.has(ref)) ||
+        (modelQuickView === "recent" && recentIndex.has(ref));
+      const matchesProvider = !modelProviderFilter || model.providerID === modelProviderFilter;
+      const matchesCapability = modelCapabilityFilter === "all" ||
+        (modelCapabilityFilter === "reasoning" && model.capabilities?.reasoning) ||
+        (modelCapabilityFilter === "tools" && model.capabilities?.tools) ||
+        (modelCapabilityFilter === "image" && model.capabilities?.image) ||
+        (modelCapabilityFilter === "open" && model.analysis?.openWeights === true);
+      const matchesPrices = (!modelMaxInput || (Number.isFinite(maxInput) && Number(model.price?.input) <= maxInput)) &&
+        (!modelMaxOutput || (Number.isFinite(maxOutput) && Number(model.price?.output) <= maxOutput));
+      const matchesContext = !modelMinContext || (Number.isFinite(minContext) && Number(model.limit?.context) >= minContext);
+      if (matchesQuickView && matchesProvider && matchesCapability && matchesPrices && matchesContext && (!normalizedQuery || text.includes(normalizedQuery))) {
+        filteredCatalog.push(model);
+        if (filteredCatalog.length >= MAX_SEARCH_RESULTS) break;
       }
-    }
-    if (!normalizedQuery && (modelProviderFilter || modelCapabilityFilter !== "all")) {
-      filteredCatalog = models.filter((model) => {
-        const matchesProvider = !modelProviderFilter || model.providerID === modelProviderFilter;
-        return matchesProvider && (modelCapabilityFilter === "all" ||
-          (modelCapabilityFilter === "reasoning" && model.capabilities?.reasoning) ||
-          (modelCapabilityFilter === "tools" && model.capabilities?.tools) ||
-          (modelCapabilityFilter === "image" && model.capabilities?.image));
-      }).slice(0, MAX_SEARCH_RESULTS);
     }
     if (modelSort !== "name") {
       const value = (model: CatalogModel): number => modelSort === "context"
         ? Number(model.limit?.context ?? -1)
-        : modelSort === "input"
+        : modelSort === "speed"
+          ? Number(model.analysis?.speed ?? -1)
+          : modelSort === "score"
+            ? Number(model.analysis?.evaluations?.[DEFAULT_BENCHMARK] ?? -1)
+            : modelSort === "input"
           ? Number(model.price?.input ?? Number.POSITIVE_INFINITY)
           : Number(model.price?.output ?? Number.POSITIVE_INFINITY);
-      filteredCatalog = [...filteredCatalog].sort((a, b) => modelSort === "name"
-        ? (a.name || a.id).localeCompare(b.name || b.id)
-        : value(a) - value(b));
+      filteredCatalog = [...filteredCatalog].sort((a, b) => value(a) - value(b) || cmpStr(a.name || a.id, b.name || b.id));
     }
     filteredCatalogKey = key;
     return filteredCatalog;
   }
 
   async function loadCatalog(directory: string, refresh = false, silent = false): Promise<void> {
-    if (!Server?.RpcAsync) return;
+    if (!serverAvailable()) return;
     if (catalogLoadPromise) {
       if (refresh) {
         catalogReloadSilent = catalogReloadQueued ? (catalogReloadSilent && silent) : silent;
@@ -480,7 +568,7 @@ export default plugin.defineWindow((ctx) => {
           // it directly instead of materializing a second copy of every row.
           normalizedCatalog = catalog.models;
           normalizedCatalogIndex = new Map(normalizedCatalog.map((model) => [`${model.providerID}\0${model.id}`, model]));
-          normalizedCatalogKey = `rpc:${state.catalogVersion}`;
+           normalizedCatalogKey = `rpc:${state.catalogVersion}:aa:${state.analysisVersion}`;
           filteredCatalogKey = "";
         }
       } catch (error) {
@@ -510,7 +598,7 @@ export default plugin.defineWindow((ctx) => {
   // a maximum wait so the panel stays responsive instead of repeatedly
   // downloading and decoding the full catalog on every event.
   function scheduleCatalogRefresh(directory: string, delay: number): void {
-    if (!directory || !Server?.RpcAsync) return;
+    if (!directory || !serverAvailable()) return;
     const now = Date.now();
     if (!catalogRefreshTimer) catalogRefreshFirstAt = now;
     if (catalogRefreshTimer) clearTimeout(catalogRefreshTimer);
@@ -519,13 +607,13 @@ export default plugin.defineWindow((ctx) => {
       catalogRefreshTimer = undefined;
       catalogRefreshFirstAt = 0;
       const currentDirectory = directoryFor();
-      if (!currentDirectory || !Server?.RpcAsync) return;
+      if (!currentDirectory || !serverAvailable()) return;
       void loadCatalog(currentDirectory, false, true);
     }, overdue ? 0 : delay);
   }
 
   function scheduleProvidersRefresh(directory: string, delay: number): void {
-    if (!directory || !Server?.RpcAsync) return;
+    if (!directory || !serverAvailable()) return;
     const now = Date.now();
     if (!providersRefreshTimer) providersRefreshFirstAt = now;
     if (providersRefreshTimer) clearTimeout(providersRefreshTimer);
@@ -534,13 +622,13 @@ export default plugin.defineWindow((ctx) => {
       providersRefreshTimer = undefined;
       providersRefreshFirstAt = 0;
       const currentDirectory = directoryFor();
-      if (!currentDirectory || !Server?.RpcAsync) return;
+      if (!currentDirectory || !serverAvailable()) return;
       void loadProviders(currentDirectory, false);
     }, overdue ? 0 : delay);
   }
 
   async function loadProviders(directory: string, refresh = false): Promise<void> {
-    if (!Server?.RpcAsync) return;
+    if (!serverAvailable()) return;
     if (providersLoadPromise) {
       if (refresh) providersReloadQueued = true;
       return providersLoadPromise;
@@ -581,7 +669,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function loadSettings(directory: string): Promise<void> {
-    if (!Server?.RpcAsync) return;
+    if (!serverAvailable()) return;
     try {
       state.settings = await rpc("settingsGet", {}, directory);
       if (state.settings?.defaultProviderScope === "project" || state.settings?.defaultProviderScope === "global") providerScope = state.settings.defaultProviderScope;
@@ -592,7 +680,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function loadVerifications(directory: string): Promise<void> {
-    if (!Server?.RpcAsync) return;
+    if (!serverAvailable()) return;
     try {
       const [response, bank] = await Promise.all([
         rpc("verificationList", {}, directory),
@@ -600,16 +688,18 @@ export default plugin.defineWindow((ctx) => {
       ]);
       state.verifications = response?.records && typeof response.records === "object" ? response.records : {};
       state.styleBank = Array.isArray(bank?.templates) ? bank.templates : [];
+      state.verificationsLoaded = true;
       state.verificationVersion++;
       changed.Fire();
     } catch (error) {
+      state.verificationsLoaded = true;
       state.error = errorText(error);
       changed.Fire();
     }
   }
 
   async function loadAnalysis(directory: string, refresh = false): Promise<void> {
-    if (!Server?.RpcAsync) return;
+    if (!serverAvailable()) return;
     state.analysisLoading = true;
     state.error = "";
     changed.Fire();
@@ -754,6 +844,64 @@ export default plugin.defineWindow((ctx) => {
     if (!catalogModels().some((entry) => entry.providerID === model.providerID && entry.id === model.id)) return;
     Composer.SetModel(model.providerID, model.id);
     selectedModelRef = `${model.providerID}/${model.id}`;
+    changed.Fire();
+  }
+
+  function toggleFavorite(model: CatalogModel): void {
+    const ref = modelRef(model);
+    if (favoriteRefs.has(ref)) favoriteRefs.delete(ref);
+    else favoriteRefs.add(ref);
+    writePreference("favorites", [...favoriteRefs].slice(0, 2000));
+    modelRowActionVersion++;
+    changed.Fire();
+  }
+
+  function toggleCompare(model: CatalogModel): void {
+    const ref = modelRef(model);
+    if (comparedRefs.has(ref)) comparedRefs.delete(ref);
+    else if (comparedRefs.size >= 4) {
+      state.error = "Compare is limited to four models. Remove one before adding another.";
+      changed.Fire();
+      return;
+    } else comparedRefs.add(ref);
+    modelRowActionVersion++;
+    changed.Fire();
+  }
+
+  function focusModel(model: CatalogModel): void {
+    focusedModelRef = modelRef(model);
+    recentRefs = [focusedModelRef, ...recentRefs.filter((ref) => ref !== focusedModelRef)].slice(0, 20);
+    writePreference("recent", recentRefs);
+    modelRowActionVersion++;
+    changed.Fire();
+  }
+
+  async function quickTestModel(model: CatalogModel, directory: string): Promise<void> {
+    if (quickTestRef) return;
+    quickTestRef = modelRef(model);
+    quickTestMessage = "Testing…";
+    changed.Fire();
+    try {
+      const result = await rpc("generateText", { prompt: "Reply with exactly OK.", maxOutputTokens: 12, model: { providerID: model.providerID, id: model.id } }, directory);
+      quickTestMessage = result?.ok === false
+        ? `Quick test failed: ${result?.error?.detail || result?.error?.message || "provider did not respond"}`
+        : `Quick test complete${typeof result?.text === "string" ? ` · ${result.text.slice(0, 80)}` : ""}.`;
+    } catch (error) {
+      quickTestMessage = `Quick test failed: ${errorText(error)}`;
+    } finally {
+      quickTestRef = "";
+      changed.Fire();
+    }
+  }
+
+  function copyCatalogCsv(): void {
+    try {
+      const csv = toCSV(catalogModels() as any, { input: 1000, output: 500, tasks: 1, currency: "USD" }, DEFAULT_BENCHMARK);
+      safeService(ctx, "System")?.CopyText?.(csv);
+      state.message = `Copied ${fmtInt(catalogModels().length)} models as CSV.`;
+    } catch (error) {
+      state.error = `CSV export failed: ${errorText(error)}`;
+    }
     changed.Fire();
   }
 
@@ -954,16 +1102,29 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  function renderModelRow(model: CatalogModel, props: any, renderedRoute: string, renderedSession: string, renderedGeneration: number, selectedKey: string, canSelect: boolean): any {
+  function renderModelRow(model: CatalogModel, props: any, renderedRoute: string, renderedSession: string, renderedGeneration: number, selectedKey: string, canSelect: boolean, directory: string): any {
+    const ref = modelRef(model);
     const isSelected = selectedKey === `${model.providerID}\0${model.id}`;
-    return ui.row({ key: `${model.providerID}/${model.id}`, gap: 10, py: 6, align: "center" }, [
+    const isFavorite = favoriteRefs.has(ref);
+    const isCompared = comparedRefs.has(ref);
+    const verification = state.verifications?.[ref];
+    const value = metrics(model as any, { input: 1000, output: 500, tasks: 1, currency: "USD" }, DEFAULT_BENCHMARK);
+    return ui.row({ key: `${model.providerID}/${model.id}`, gap: 8, py: 6, align: "center", minH: 70 }, [
       ui.col({ gap: 2, grow: 1, minW: 0 }, [
         ui.text(model.name || model.id, { color: "text-strong", truncate: true }),
         ui.text(`${model.provider || model.providerID} · ${model.id}`, { color: "text-weak", mono: true, truncate: true }),
-        ui.text(`Context ${displayNumber(model.limit?.context)} · Output ${displayNumber(model.limit?.output)} · In ${displayPrice(model.price?.input)} · Out ${displayPrice(model.price?.output)}`, { color: "text-weak", size: 11, truncate: true }),
+        ui.text(`Context ${displayNumber(model.limit?.context)} · Output ${displayNumber(model.limit?.output)} · In ${displayPrice(model.price?.input)} · Out ${displayPrice(model.price?.output)}${value.score != null ? ` · AI ${value.score.toFixed(1)}` : ""}`, { color: "text-weak", size: 11, truncate: true }),
       ]),
+      model.price?.input === 0 && model.price?.output === 0 ? ui.badge({ text: "free", variant: "success" }) : null,
+      verification?.label ? ui.badge({ text: "verified", variant: "success" }) : null,
+      verification?.mismatch === "mismatch" ? ui.badge({ text: "suspect", variant: "danger" }) : null,
       model.capabilities?.reasoning ? ui.badge({ text: "reasoning", variant: "accent" }) : null,
       model.capabilities?.tools ? ui.badge({ text: "tools", variant: "subtle" }) : null,
+      ui.button({ text: isFavorite ? "★" : "☆", variant: isFavorite ? "primary" : "ghost", help: isFavorite ? "Remove favorite" : "Add favorite", onPress: () => toggleFavorite(model) }),
+      ui.button({ text: isCompared ? "Compared" : "Compare", variant: isCompared ? "neutral" : "ghost", disabled: !isCompared && comparedRefs.size >= 4, onPress: () => toggleCompare(model) }),
+      ui.button({ text: "Details", variant: "ghost", onPress: () => focusModel(model) }),
+      ui.button({ text: quickTestRef === ref ? "Testing…" : "Test", variant: "ghost", loading: quickTestRef === ref, disabled: Boolean(quickTestRef), onPress: () => void quickTestModel(model, directory) }),
+      ui.button({ text: "Check", variant: "ghost", disabled: state.checking, onPress: () => void verifySelected(directory, model) }),
       ui.button({
         text: isSelected ? "Selected" : "Use model",
         variant: isSelected ? "neutral" : "outline",
@@ -976,51 +1137,73 @@ export default plugin.defineWindow((ctx) => {
   function renderModels(view: any, props: any): any {
     const models = catalogModels();
     const query = searchEditor.Text().trim().toLowerCase();
+    modelMaxInput = maxInputEditor.Text().trim();
+    modelMaxOutput = maxOutputEditor.Text().trim();
+    modelMinContext = minContextEditor.Text().trim();
     const filtered = filteredModels(query);
     const providerOptions = [...new Map(models.map((model) => [model.providerID, model.provider || model.providerID])).entries()]
-      .sort((a, b) => a[1].localeCompare(b[1]));
+      .sort((a, b) => cmpStr(a[1], b[1]));
     const routed = Sessions?.Routed?.();
     const session = Sessions?.Get?.(props.sessionId);
     const renderedRoute = sessionIdentity(routed);
     const renderedSession = sessionIdentity(session);
     const renderedGeneration = routeGeneration;
     const selected = selectedModel(props);
+    const comparedModels = models.filter((model) => comparedRefs.has(modelRef(model)));
+    const inspected = focusedModelRef === "__closed__"
+      ? null
+      : focusedModelRef
+        ? catalogModels().find((model) => modelRef(model) === focusedModelRef) || selected
+        : selected;
     const selectedKey = selected ? `${selected.providerID}\0${selected.id}` : "";
-    const endpointRef = selected ? JSON.stringify([selected.providerID, selected.id]) : "";
+    const endpointRef = inspected ? JSON.stringify([inspected.providerID, inspected.id]) : "";
     const endpoint = endpointRef ? state.endpointByModel[endpointRef] : null;
+    if (inspected && !state.endpointByModel[endpointRef] && !state.endpointLoading[endpointRef]) {
+      void loadModelEndpoint(inspected, directoryFor(props));
+    }
     const panelState = Layout?.PanelState?.("catalog", props.sessionId) || "";
     const composerActive = Boolean(Composer?.Active?.());
     const routeMatches = !!routed && !!session && routed.id === props.sessionId && routed.serverId === session.serverId && routed.directory === props.directory && session.directory === props.directory;
     const canSelect = props?.active !== false && routeMatches && (panelState === "selected" || panelState === "visible") && composerActive;
-    const modelInfo = selected && Models?.Get ? (() => {
+    const modelInfo = inspected && Models?.Get ? (() => {
       try {
-        const info = Models.Get(selected.providerID, selected.id);
+        const info = Models.Get(inspected.providerID, inspected.id);
         return info && typeof info === "object" ? info : null;
       } catch {
         return null;
       }
     })() : null;
     const version = [
-      state.catalogVersion, searchEditor.Version?.() ?? 0, routeGeneration,
+      state.catalogVersion, state.analysisVersion, state.verificationVersion, searchEditor.Version?.() ?? 0,
+      maxInputEditor.Version?.() ?? 0, maxOutputEditor.Version?.() ?? 0, minContextEditor.Version?.() ?? 0, routeGeneration,
       filtered.length, models.length, panelState, composerActive, props?.active !== false,
-      renderedRoute, renderedSession, selected?.providerID || "", selected?.id || "", (selected as any)?.variant || "",
+      renderedRoute, renderedSession, selected?.providerID || "", selected?.id || "", (selected as any)?.variant || "", focusedModelRef,
       modelInfo?.providerName || "", modelInfo?.modelName || "", modelInfo?.contextLimit ?? "", modelInfo?.outputLimit ?? "", modelInfo?.paid ?? "",
-      state.loading, state.error, state.message, endpointRef, endpoint ? JSON.stringify(endpoint) : "", Boolean(state.endpointLoading[endpointRef]),
-      modelProviderFilter, modelCapabilityFilter, modelSort,
+      state.loading, state.analysisLoading, state.error, state.message, quickTestMessage, endpointRef, endpoint ? JSON.stringify(endpoint) : "", Boolean(state.endpointLoading[endpointRef]),
+      modelProviderFilter, modelCapabilityFilter, modelSort, modelQuickView, modelMaxInput, modelMaxOutput, modelMinContext, modelRowActionVersion,
     ].join(":");
     const metadataValue = (key: string, value: unknown): any => value === undefined || value === null || value === ""
       ? null
       : ui.row({ key, gap: 8 }, [ui.text(`${key}:`, { color: "text-weak" }), ui.text(String(value), { color: "text-strong" })]);
-    return view.Memo("models-view", version, () => ui.col({ w: "full", h: "full", gap: 10 }, [
+    return view.Memo("models-view", version, () => ui.col({ w: "full", h: "full", minH: 0, grow: 1, gap: 8 }, [
       ui.row({ gap: 8, align: "center" }, [
         ui.text("Model catalog", { size: 15, weight: "semibold", color: "text-strong" }),
-        ui.badge({ text: `${models.length.toLocaleString()} models`, variant: "subtle" }),
+        ui.badge({ text: `${fmtInt(filtered.length)} / ${fmtInt(models.length)} models`, variant: "subtle" }),
         ui.spacer({ grow: 1 }),
-        ui.button({ text: "Refresh", icon: "refresh", variant: "outline", loading: state.loading, onPress: () => void loadCatalog(directoryFor(props), true) }),
+        ui.button({ text: "Copy CSV", variant: "ghost", onPress: copyCatalogCsv }),
+        ui.button({ text: state.analysis?.models?.length ? "Intelligence loaded" : "Load intelligence", variant: state.analysis?.models?.length ? "neutral" : "ghost", loading: state.analysisLoading, onPress: () => void loadAnalysis(directoryFor(props), true) }),
+        ui.button({ text: "Refresh", icon: "refresh", variant: "outline", loading: state.loading, onPress: () => { void loadCatalog(directoryFor(props), true); if (state.analysis?.models?.length) void loadAnalysis(directoryFor(props), true); } }),
       ]),
       ui.text(selected ? `Routed model: ${selected.providerID}/${selected.id}${(selected as any).variant ? ` (${(selected as any).variant})` : ""}` : "No active session", { color: "text-weak" }),
       ui.field({ editor: searchEditor, placeholder: "Search models and providers", icon: "magnifying-glass", clearable: true }),
-      ui.row({ gap: 8, align: "center" }, [
+      ui.row({ gap: 5, align: "center", wrap: true }, [
+        ...(["all", "favorites", "free", "verified", "suspect", "compared", "recent"] as const).map((viewName) => ui.button({
+          text: viewName === "all" ? "All" : viewName[0].toUpperCase() + viewName.slice(1),
+          variant: modelQuickView === viewName ? "primary" : "ghost",
+          onPress: () => { modelQuickView = viewName; filteredCatalogKey = ""; changed.Fire(); },
+        })),
+      ]),
+      ui.row({ gap: 8, align: "center", wrap: true }, [
         ui.select({
           value: modelProviderFilter,
           options: [{ value: "", label: `All providers (${providerOptions.length})` }, ...providerOptions.map(([value, label]) => ({ value, label }))],
@@ -1033,6 +1216,7 @@ export default plugin.defineWindow((ctx) => {
             { value: "reasoning", label: "Reasoning" },
             { value: "tools", label: "Tools" },
             { value: "image", label: "Vision" },
+            { value: "open", label: "Open weights" },
           ],
           onChange: (event: any) => { modelCapabilityFilter = event.value || "all"; filteredCatalogKey = ""; changed.Fire(); },
         }),
@@ -1043,24 +1227,38 @@ export default plugin.defineWindow((ctx) => {
             { value: "context", label: "Sort by context" },
             { value: "input", label: "Sort by input price" },
             { value: "output", label: "Sort by output price" },
+            { value: "score", label: "Sort by intelligence" },
+            { value: "speed", label: "Sort by speed" },
           ],
           onChange: (event: any) => { modelSort = event.value || "name"; filteredCatalogKey = ""; changed.Fire(); },
         }),
       ]),
-      selected ? ui.col({ gap: 4, role: "group", label: "Model metadata" }, [
-        ui.text("Model details", { role: "heading", size: 13, weight: "semibold", color: "text-strong" }),
-        ui.text(`Catalog identity: ${selected.providerID}/${selected.id}`, { color: "text-weak", mono: true }),
+      ui.row({ gap: 8, align: "center", wrap: true }, [
+        ui.field({ editor: maxInputEditor, placeholder: "Max input $/1M" }),
+        ui.field({ editor: maxOutputEditor, placeholder: "Max output $/1M" }),
+        ui.field({ editor: minContextEditor, placeholder: "Min context" }),
+        ui.text(quickTestMessage, { color: /failed/i.test(quickTestMessage) ? "status-danger" : "text-weak", size: 11, truncate: true }),
+      ]),
+      inspected ? ui.col({ gap: 4, role: "group", label: "Model metadata", fill: "surface-1", pad: 8, minH: 0 }, [
+        ui.row({ gap: 8, align: "center" }, [
+          ui.text("Model details", { role: "heading", size: 13, weight: "semibold", color: "text-strong" }),
+          ui.spacer({ grow: 1 }),
+          ui.button({ text: "Close details", variant: "ghost", onPress: () => { focusedModelRef = "__closed__"; changed.Fire(); } }),
+        ]),
+        ui.text(`Catalog identity: ${inspected.providerID}/${inspected.id}`, { color: "text-weak", mono: true }),
         metadataValue("Provider", modelInfo?.providerName),
         metadataValue("Model", modelInfo?.modelName),
         metadataValue("Context limit", modelInfo?.contextLimit),
         metadataValue("Output limit", modelInfo?.outputLimit),
         metadataValue("Billing", typeof modelInfo?.paid === "boolean" ? (modelInfo.paid ? "Paid" : "Free") : undefined),
+        inspected.analysis ? metadataValue("Intelligence", inspected.analysis.evaluations?.[DEFAULT_BENCHMARK]) : null,
+        inspected.analysis ? metadataValue("Speed", inspected.analysis.speed != null ? `${inspected.analysis.speed} tokens/s` : undefined) : null,
         !modelInfo ? ui.text("No model metadata available.", { color: "text-weak" }) : null,
         ui.row({ gap: 8, align: "center" }, [
           ui.text("Inference endpoint", { color: "text-strong" }),
           ui.spacer({ grow: 1 }),
           endpoint ? ui.badge({ text: endpoint.effective || "unresolved", variant: "subtle" }) : null,
-          ui.button({ text: state.endpointLoading[endpointRef] ? "Loading…" : "Inspect", variant: "outline", loading: Boolean(state.endpointLoading[endpointRef]), onPress: () => void loadModelEndpoint(selected, directoryFor(props)) }),
+          ui.button({ text: state.endpointLoading[endpointRef] ? "Loading…" : "Inspect", variant: "outline", loading: Boolean(state.endpointLoading[endpointRef]), onPress: () => void loadModelEndpoint(inspected, directoryFor(props)) }),
         ]),
         endpoint ? ui.row({ gap: 8, align: "center" }, [
           ui.select({
@@ -1072,18 +1270,31 @@ export default plugin.defineWindow((ctx) => {
               { value: "responses", label: "Responses API" },
               { value: "chat-completions", label: "Chat Completions" },
             ],
-            onChange: (event: any) => { if (selected && event.value) void setModelEndpoint(selected, event.value, directoryFor(props)); },
+             onChange: (event: any) => { if (inspected && event.value) void setModelEndpoint(inspected, event.value, directoryFor(props)); },
           }),
           ui.text(`${endpoint.source || "provider"}${endpoint.detected ? ` · detected ${endpoint.detected}` : ""}`, { color: "text-weak", size: 11 }),
         ]) : null,
       ]) : null,
+      comparedModels.length ? ui.frame({ direction: "col", gap: 4, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1, minH: 0 }, [
+        ui.row({ gap: 8, align: "center" }, [
+          ui.text(`Compare (${comparedModels.length}/4)`, { weight: "semibold", color: "text-strong" }),
+          ui.spacer({ grow: 1 }),
+          ui.button({ text: "Clear compare", variant: "ghost", onPress: () => { comparedRefs.clear(); modelRowActionVersion++; changed.Fire(); } }),
+        ]),
+        ...comparedModels.map((model) => ui.row({ key: `compare:${modelRef(model)}`, gap: 8, align: "center" }, [
+          ui.text(`${model.name || model.id} · ${model.providerID}`, { color: "text-weak", truncate: true }),
+          ui.spacer({ grow: 1 }),
+          ui.text(`In ${displayPrice(model.price?.input)} · Out ${displayPrice(model.price?.output)} · Context ${displayNumber(model.limit?.context)}`, { color: "text-weak", size: 11, truncate: true }),
+          ui.button({ text: "Remove", variant: "ghost", onPress: () => toggleCompare(model) }),
+        ])),
+      ]) : null,
       state.error ? ui.text(state.error, { color: "status-danger", wrap: true }) : null,
       state.message ? ui.text(state.message, { color: "status-success", wrap: true }) : null,
       filtered.length && nativeRuntime
-        ? ui.virtualList({ count: filtered.length, estimatedRowHeight: 64, version, scrollY: true, gap: 2, rowKey: (index: number) => `${filtered[index].providerID}\0${filtered[index].id}`, renderRow: (index: number) => renderModelRow(filtered[index], props, renderedRoute, renderedSession, renderedGeneration, selectedKey, canSelect) })
+        ? ui.virtualList({ count: filtered.length, estimatedRowHeight: 82, grow: 1, minH: 0, version, scrollY: true, gap: 2, rowKey: (index: number) => `${filtered[index].providerID}\0${filtered[index].id}`, renderRow: (index: number) => renderModelRow(filtered[index], props, renderedRoute, renderedSession, renderedGeneration, selectedKey, canSelect, directoryFor(props)) })
         : filtered.length
-          ? ui.col({ gap: 2, scrollY: true }, filtered.slice(0, 200).map((model) => renderModelRow(model, props, renderedRoute, renderedSession, renderedGeneration, selectedKey, canSelect)))
-        : ui.text(models.length ? "No models match your search." : "No models are available from the active server.", { color: "text-weak" }),
+          ? ui.col({ gap: 2, grow: 1, minH: 0, scrollY: true }, filtered.slice(0, 200).map((model) => renderModelRow(model, props, renderedRoute, renderedSession, renderedGeneration, selectedKey, canSelect, directoryFor(props))))
+        : ui.col({ grow: 1, minH: 0, align: "center", justify: "center" }, [ui.text(models.length ? "No models match your search (or filters)." : "No models are available from the active server.", { color: "text-weak" }), modelQuickView !== "all" ? ui.button({ text: "Show all models", variant: "ghost", onPress: () => { modelQuickView = "all"; changed.Fire(); } }) : null]),
     ]));
   }
 
@@ -1123,7 +1334,7 @@ export default plugin.defineWindow((ctx) => {
     return view.Memo("providers-view", version, () => ui.col({ w: "full", h: "full", gap: 10, scrollY: true }, [
       ui.row({ gap: 8, align: "center" }, [
         ui.text("Providers", { size: 15, weight: "semibold", color: "text-strong" }),
-        ui.badge({ text: state.providersLoading ? "Loading…" : query ? `${visible.length.toLocaleString()} of ${providers.length.toLocaleString()} providers` : `${providers.length} configured`, variant: state.providersLoading ? "accent" : "subtle" }),
+        ui.badge({ text: state.providersLoading ? "Loading…" : query ? `${fmtInt(visible.length)} of ${fmtInt(providers.length)} providers` : `${providers.length} configured`, variant: state.providersLoading ? "accent" : "subtle" }),
         ui.spacer({ grow: 1 }),
         ui.button({ text: "Reload list", icon: "refresh", variant: "ghost", loading: state.providersLoading, onPress: () => void loadProviders(directory, true) }),
         ui.button({ text: "Refresh all", icon: "refresh", variant: "outline", loading: state.loading, onPress: () => void refreshProviders(directory) }),
@@ -1225,7 +1436,7 @@ export default plugin.defineWindow((ctx) => {
           const record = records[index];
           return ui.frame({ direction: "col", gap: 3, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
             ui.row({ gap: 8 }, [ui.text(`${record.providerID}/${record.modelID}`, { color: "text-strong", mono: true }), ui.spacer({ grow: 1 }), ui.badge({ text: record.decision || "unknown", variant: record.mismatch === "mismatch" ? "danger" : "subtle" })]),
-            ui.text(new Date(record.checkedAt || Date.now()).toLocaleString(), { color: "text-weak", size: 11 }),
+            ui.text(fmtDate(record.checkedAt || Date.now()), { color: "text-weak", size: 11 }),
             record.ccfp ? ui.text(`CCFingerprint: ${record.ccfp.decision} · ${record.ccfp.probesAnswered}/${record.ccfp.probesTotal} probes`, { color: "text-weak", wrap: true }) : null,
             record.style ? ui.text(`Style: ${record.style.decision} · ${record.style.probesAnswered}/${record.style.probesTotal} probes`, { color: "text-weak", wrap: true }) : null,
             record.errorMessage ? ui.text(record.errorMessage, { color: "text-weak", wrap: true, selectable: true }) : null,
@@ -1233,7 +1444,7 @@ export default plugin.defineWindow((ctx) => {
         },
       }) : records.length ? ui.col({ gap: 6 }, records.slice(0, 100).map((record) => ui.frame({ direction: "col", gap: 3, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
         ui.row({ gap: 8 }, [ui.text(`${record.providerID}/${record.modelID}`, { color: "text-strong", mono: true }), ui.spacer({ grow: 1 }), ui.badge({ text: record.decision || "unknown", variant: record.mismatch === "mismatch" ? "danger" : "subtle" })]),
-        ui.text(new Date(record.checkedAt || Date.now()).toLocaleString(), { color: "text-weak", size: 11 }),
+        ui.text(fmtDate(record.checkedAt || Date.now()), { color: "text-weak", size: 11 }),
         record.errorMessage ? ui.text(record.errorMessage, { color: "text-weak", wrap: true, selectable: true }) : null,
       ]))) : ui.text("No verification records yet.", { color: "text-weak" }),
     ]));
@@ -1241,7 +1452,7 @@ export default plugin.defineWindow((ctx) => {
 
   function renderBenchmarkRow(record: AnyRecord): any {
     const metrics = Object.entries(record.evaluations || {}).filter(([, value]) => typeof value === "number").slice(0, 4)
-      .map(([key, value]) => `${key}: ${Number(value).toLocaleString()}`).join(" · ");
+      .map(([key, value]) => `${key}: ${fmtInt(Number(value))}`).join(" · ");
     return ui.frame({ direction: "col", gap: 3, pad: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
       ui.row({ gap: 8, align: "center" }, [ui.text(record.name || record.slug || record.id || "Model", { color: "text-strong", truncate: true }), ui.spacer({ grow: 1 }), record.openWeights ? ui.badge({ text: "open weights", variant: "subtle" }) : null]),
       ui.text([record.creator, record.releaseDate, record.reasoning ? "reasoning" : null].filter(Boolean).join(" · "), { color: "text-weak", size: 11 }),
@@ -1298,7 +1509,7 @@ export default plugin.defineWindow((ctx) => {
   function scheduleServerRefresh(event?: any): void {
     const type = String(event?.type || "").toLowerCase();
     const directory = directoryFor();
-    if (!directory || !Server?.RpcAsync) return;
+    if (!directory || !serverAvailable()) return;
     if (embedID) postEmbed(embedID, { type: "studio-event", event });
     if (type.includes("verificationupdated")) {
       void loadVerifications(directory);
@@ -1383,6 +1594,7 @@ export default plugin.defineWindow((ctx) => {
       if (!state.catalog && !state.loading) void loadCatalog(directory);
       else if (state.catalog && directory && state.loadedDirectory && directory !== state.loadedDirectory && !state.loading) void loadCatalog(directory);
       if (!state.settings && !state.loading) void loadSettings(directory);
+      if (!state.verificationsLoaded) void loadVerifications(directory);
       if (activeTab === "providers" && !state.providers && !state.providersLoading) void loadProviders(directory);
       if (activeTab === "benchmarks" && !state.analysis && !state.analysisLoading) void loadAnalysis(directory);
       const tabs = [
@@ -1393,7 +1605,7 @@ export default plugin.defineWindow((ctx) => {
         { id: "settings", label: "Settings" },
       ];
       const body = activeTab === "providers" ? renderProviders(view, props) : activeTab === "benchmarks" ? renderBenchmarks(view, props) : activeTab === "verification" ? renderVerification(view, props) : activeTab === "settings" ? renderSettings(view, props) : renderModels(view, props);
-      return ui.col({ w: "full", h: "full", gap: 12, pad: 16, fill: "bg-base" }, [
+      return ui.col({ w: "full", h: "full", minH: 0, grow: 1, gap: 12, pad: 16, fill: "bg-base" }, [
         ui.row({ gap: 8, align: "center" }, [ui.text("Model Studio", { size: 17, weight: "semibold", color: "text-strong" }), ui.spacer({ grow: 1 }), ui.text(directory || "No workspace", { color: "text-weak", mono: true, truncate: true })]),
         ui.tabs({ value: activeTab, items: tabs, variant: "underline", onChange: (event: any) => { activeTab = event.value || "models"; changed.Fire(); } }),
         body,

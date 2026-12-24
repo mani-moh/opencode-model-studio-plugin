@@ -31,7 +31,27 @@ const normalizeName = (value: unknown): string =>
 export const modelRef = (model: { readonly providerID: string; readonly id: string }): string =>
   JSON.stringify([model.providerID, model.id]);
 
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+// The Rune/PsychoScript VM has no Intl global; explorer is bundled into gui/init.js,
+// so constructing a Collator unguarded at module load kills the whole plugin entry
+// before defineWindow runs. Keep the real collator where Intl exists (server/embed).
+const naturalCompare = (a: string, b: string): number => {
+  const ax = String(a).split(/(\d+)/);
+  const bx = String(b).split(/(\d+)/);
+  for (let i = 0; i < Math.min(ax.length, bx.length); i++) {
+    if (ax[i] === bx[i]) continue;
+    const an = /^\d+$/.test(ax[i]) ? Number(ax[i]) : NaN;
+    const bn = /^\d+$/.test(bx[i]) ? Number(bx[i]) : NaN;
+    if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+    const al = ax[i].toLowerCase();
+    const bl = bx[i].toLowerCase();
+    return al < bl ? -1 : al > bl ? 1 : 0;
+  }
+  return ax.length - bx.length;
+};
+const collator: { compare(a: string, b: string): number } =
+  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+    ? new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
+    : { compare: naturalCompare };
 
 const variantIdentityTokens = new Set([
   "base",
@@ -461,7 +481,7 @@ export function benchmarkRatings(model: {
     const ai = PRIORITY_BENCHMARKS.indexOf(a.key);
     const bi = PRIORITY_BENCHMARKS.indexOf(b.key);
     if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
-    return a.label.localeCompare(b.label);
+    return collator.compare(a.label, b.label);
   });
   return entries;
 }

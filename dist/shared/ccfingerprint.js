@@ -119,7 +119,7 @@ export function selectCcfpProbes(dataset) {
     }
     const quickKnowledge = dataset.knowledge.filter((k) => k.quick);
     const kPool = quickKnowledge.length >= 3 ? quickKnowledge : dataset.knowledge;
-    const sortedK = [...kPool].sort((a, b) => a.date.localeCompare(b.date));
+    const sortedK = [...kPool].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
     const pickedK = [];
     if (sortedK.length > 0)
         pickedK.push(sortedK[0]);

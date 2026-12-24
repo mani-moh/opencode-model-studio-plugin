@@ -7578,7 +7578,23 @@ var aa_aliases_default = {
 
 // dist/shared/explorer.js
 var modelRef = (model) => JSON.stringify([model.providerID, model.id]);
-var collator = new Intl.Collator(void 0, { numeric: true, sensitivity: "base" });
+var naturalCompare = (a, b) => {
+  const ax = String(a).split(/(\d+)/);
+  const bx = String(b).split(/(\d+)/);
+  for (let i = 0; i < Math.min(ax.length, bx.length); i++) {
+    if (ax[i] === bx[i])
+      continue;
+    const an = /^\d+$/.test(ax[i]) ? Number(ax[i]) : NaN;
+    const bn = /^\d+$/.test(bx[i]) ? Number(bx[i]) : NaN;
+    if (Number.isFinite(an) && Number.isFinite(bn))
+      return an - bn;
+    const al = ax[i].toLowerCase();
+    const bl = bx[i].toLowerCase();
+    return al < bl ? -1 : al > bl ? 1 : 0;
+  }
+  return ax.length - bx.length;
+};
+var collator = typeof Intl !== "undefined" && typeof Intl.Collator === "function" ? new Intl.Collator(void 0, { numeric: true, sensitivity: "base" }) : { compare: naturalCompare };
 var verifiedIdentityAliases = new Map(Object.entries(aa_aliases_default));
 
 // dist/server/storage.js
