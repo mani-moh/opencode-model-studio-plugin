@@ -121,6 +121,17 @@ function normalizeModel(raw: any): CatalogModel | null {
   return normalized;
 }
 
+// Rune normally supplies parsed JSON. A text-only response must not pass
+// through as the HTTP envelope, even when the server returned status 200.
+function rpcOutput(response: AnyRecord): any {
+  let body = response.json ?? response;
+  if (response.json == null && typeof response.text === "string" && response.text.trim()) {
+    try { body = JSON.parse(response.text); }
+    catch { throw new Error("Model Studio received an invalid server response."); }
+  }
+  return body?.output && typeof body.output === "object" ? body.output : body;
+}
+
 function decodeCompactCatalog(payload: any): AnyRecord {
   const dictionaries = payload?.dictionaries || {};
   const columns = payload?.columns || {};
@@ -130,11 +141,13 @@ function decodeCompactCatalog(payload: any): AnyRecord {
   const priceSources: string[] = Array.isArray(dictionaries.priceSources) ? dictionaries.priceSources : [];
   const limitSources: string[] = Array.isArray(dictionaries.limitSources) ? dictionaries.limitSources : [];
   const metadataRows: any[] | null = Array.isArray(payload?.metadata) ? payload.metadata : null;
-  const count = Array.isArray(columns.id) ? columns.id.length : 0;
+  if (!Array.isArray(columns.id)) throw new Error("Missing compact model IDs");
+  const count = columns.id.length;
   const models: CatalogModel[] = new Array(count);
   for (let index = 0; index < count; index++) {
     const providerID = providerIDs[columns.provider?.[index]] || "";
     const id = columns.id[index];
+    if (typeof id !== "string" || !id || typeof providerID !== "string" || !providerID) throw new Error("Invalid catalog identity");
     const name = columns.name?.[index] || id;
     const provider = providerNames[columns.providerName?.[index]] || providerID;
     const flags = columns.capabilities?.[index] || 0;
@@ -347,8 +360,8 @@ module.exports = plugin.defineWindow((ctx) => {
         notify(String(message.input?.title || "Model Studio"), message.input?.description, message.input?.variant || "default");
         result = true;
       } else if (method === "copy") {
-        safeService(ctx, "System")?.CopyText?.(String(message.input?.text || ""));
-        result = true;
+        const system = safeService(ctx, "System");
+        result = typeof system?.CopyText === "function" && system.CopyText(String(message.input?.text || "")) !== false;
       } else if (method === "confirm") {
         result = await Dialog?.ConfirmAsync?.({
           title: message.input?.title || "Confirm",
@@ -374,8 +387,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
         // HTTP RPC wraps the handler result in { output: ... }; the embed
         // expects the handler result itself (same unwrap as native rpc()).
-        const body = response.json ?? response;
-        result = body?.output && typeof body.output === "object" ? body.output : body;
+        result = rpcOutput(response);
       } else {
         throw new Error(`Unknown Model Studio bridge request '${String(method)}'.`);
       }
@@ -438,11 +450,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!Server?.RpcAsync && !Server?.RequestAsync) throw new Error("The Model Studio server plugin is not available. Build and enable the server plugin first.");
     const response = await serverRpcCall(method, input, { directory, timeout: 300 });
     if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${method}' failed.`);
-    // Rune returns a ServerResponse whose decoded body is in `json`. A few
-    // host builds return the decoded value directly, so accept both shapes.
-    const body = response?.json ?? response;
-    if (body?.output && typeof body.output === "object") return body.output;
-    return body ?? {};
+    return rpcOutput(response);
   }
 
   function directoryFor(props?: any): string {
@@ -562,6 +570,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const payload = await rpc("catalog", { catalogOnly: true, compact: true, ...(refresh ? { refresh: true } : {}) }, directory);
         const compact = payload?.compact === 1;
         const catalog = compact ? decodeCompactCatalog(payload) : payload;
+        if (!Array.isArray(catalog?.models)) throw new Error("Missing catalog rows");
         state.catalog = catalog;
         state.catalogVersion++;
         state.loadedDirectory = directory;

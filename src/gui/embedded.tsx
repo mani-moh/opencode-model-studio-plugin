@@ -1,9 +1,8 @@
-import { ErrorBoundary, For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
-import type { EnrichedModel } from "../shared/types.js";
-import { modelRef } from "../shared/explorer.js";
 import { getStudioStore } from "./services/studioStore.js";
 import { ModelsTab } from "./components/ModelsTab.js";
+import { StudioBoundary } from "./components/StudioBoundary.js";
 import { ProvidersTab } from "./components/ProvidersTab.js";
 import { VerificationTab } from "./components/VerificationTab.js";
 import { QuickSwitcher } from "./components/QuickSwitcher.js";
@@ -34,7 +33,9 @@ function decodeCompactCatalog(payload: any): any {
   const variants: any[] = Array.isArray(dictionaries.variants) ? dictionaries.variants : [];
   const priceSources: string[] = Array.isArray(dictionaries.priceSources) ? dictionaries.priceSources : [];
   const limitSources: string[] = Array.isArray(dictionaries.limitSources) ? dictionaries.limitSources : [];
-  const count = Array.isArray(columns.id) ? columns.id.length : 0;
+  // A missing id column is a broken response, not a valid empty catalog.
+  if (!Array.isArray(columns.id)) throw new Error("Missing compact model IDs");
+  const count = columns.id.length;
   const models = new Array(count);
   for (let index = 0; index < count; index++) {
     const providerID = providers[columns.provider?.[index]] || "";
@@ -143,13 +144,6 @@ function bridge() {
   };
 }
 
-function makeSettingsUi() {
-  const Button = (props: { children: any; onClick: () => void; danger?: boolean; disabled?: boolean }) => (
-    <button type="button" class={`ms-btn${props.danger ? " ms-btn-danger" : ""}`} disabled={props.disabled} onClick={props.onClick}>{props.children}</button>
-  );
-  return { Button };
-}
-
 function App(props: { readonly host: HostState; readonly io: ReturnType<typeof bridge> }) {
   const host = props.host;
   const io = props.io;
@@ -193,7 +187,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
     toast: {
       show: (options: any) => { void io.request("toast", options).catch(() => undefined); },
     },
-    system: { copy: (text: string) => { void io.request("copy", { text }).catch(() => undefined); } },
+    system: { copy: (text: string) => io.request("copy", { text }).catch(() => false) },
     dialogs: {
       confirm: async (options: any) => Boolean(await io.request("confirm", options).catch(() => false)),
     },
@@ -255,12 +249,6 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
   };
 
   return (
-    <ErrorBoundary fallback={(error) => (
-      <div class="ms-root" style={{ padding: "20px", overflow: "auto" }}>
-        <h2>Model Studio failed to render</h2>
-        <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{error instanceof Error ? `${error.name}: ${error.message}` : String(error)}</pre>
-      </div>
-    )}>
     <div class="ms-root" style={{ height: "100vh", width: "100%", "max-width": "100vw", "min-width": 0, overflow: "hidden", display: "flex", "flex-direction": "column" }}>
       <header class="ms-header">
         <div class="ms-header-left">
@@ -270,7 +258,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
               {(tab) => <button type="button" role="tab" class="ms-tab" aria-selected={activeTab() === tab} onClick={() => setActiveTab(tab)}>
                 {tab[0].toUpperCase() + tab.slice(1)}
                 <Show when={tab === "models"}><span class="ms-tab-count">{store.filteredModels().length.toLocaleString()}</span></Show>
-                <Show when={tab === "providers" && store.providersData()}><span class="ms-tab-count">{store.providersData()!.providers.length}</span></Show>
+                <Show when={tab === "providers" && store.providersData()?.providers}><span class="ms-tab-count">{store.providersData()?.providers?.length}</span></Show>
                 <Show when={tab === "verification"}><span class="ms-tab-count">{Object.keys(store.verifications).length}</span></Show>
               </button>}
             </For>
@@ -285,31 +273,43 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
       </header>
       <main class="ms-body" style={{ flex: 1, "min-height": 0 }}>
         <Show when={activeTab() === "models"}>
-          <ModelsTab ctx={ctx} session={session} screen={screen} store={store} onUsed={() => undefined} />
+          <StudioBoundary area="Models" copy={ctx.system.copy}>
+            <ModelsTab ctx={ctx} session={session} screen={screen} store={store} onUsed={() => undefined} />
+          </StudioBoundary>
         </Show>
         <Show when={activeTab() === "providers"}>
-          <ProvidersTab ctx={ctx} store={store} />
+          {/* ProvidersTab forces discovery on mount; never remount it as a retry. */}
+          <StudioBoundary area="Providers" copy={ctx.system.copy} backToModels={() => setActiveTab("models")}>
+            <ProvidersTab ctx={ctx} store={store} />
+          </StudioBoundary>
         </Show>
         <Show when={activeTab() === "verification"}>
-          <VerificationTab ctx={ctx} session={session} screen={screen} store={store} />
+          <StudioBoundary area="Verification" copy={ctx.system.copy}>
+            <VerificationTab ctx={ctx} session={session} screen={screen} store={store} />
+          </StudioBoundary>
         </Show>
         <Show when={activeTab() === "settings"}>
-          <SettingsSurface ctx={ctx} store={store} onMessage={setMessage} />
+          <StudioBoundary area="Settings" copy={ctx.system.copy}>
+            <SettingsSurface ctx={ctx} store={store} onMessage={setMessage} />
+          </StudioBoundary>
         </Show>
       </main>
       <Show when={message()}><div class="ms-status-strip">{message()}</div></Show>
       <Show when={quickOpen()}>
-        <QuickSwitcher ctx={ctx} session={session} screen={screen} store={store} onClose={() => setQuickOpen(false)} />
+        <StudioBoundary area="Quick switch" copy={ctx.system.copy} onClose={() => setQuickOpen(false)}>
+          <QuickSwitcher ctx={ctx} session={session} screen={screen} store={store} onClose={() => setQuickOpen(false)} />
+        </StudioBoundary>
       </Show>
       <Show when={checkOpen()}>
         <div class="ms-submodal-backdrop" style={{ position: "fixed", inset: "0", "z-index": 200 }} onClick={(event) => { if (event.target === event.currentTarget) setCheckOpen(false); }}>
           <div class="ms-submodal" style={{ width: "min(520px, 92vw)" }}>
-            <CheckModelPopover ctx={ctx} session={session} screen={screen} close={() => setCheckOpen(false)} onOpenStudio={(tab) => { setCheckOpen(false); if (tab && tab !== "models") setActiveTab(tab as "providers" | "verification"); }} />
+            <StudioBoundary area="Check model" copy={ctx.system.copy} onClose={() => setCheckOpen(false)}>
+              <CheckModelPopover ctx={ctx} session={session} screen={screen} close={() => setCheckOpen(false)} onOpenStudio={(tab) => { setCheckOpen(false); if (tab && tab !== "models") setActiveTab(tab as "providers" | "verification"); }} />
+            </StudioBoundary>
           </div>
         </div>
       </Show>
     </div>
-    </ErrorBoundary>
   );
 }
 
@@ -327,7 +327,7 @@ function SettingsSurface(props: { readonly ctx: any; readonly store: ReturnType<
     <div class="ms-status-strip"><strong>Universal reasoning efforts</strong><ButtonToggle value={settings().universalReasoningEfforts} onChange={(value) => void patch({ universalReasoningEfforts: value })} /></div>
     <div class="ms-status-strip"><strong>Artificial Analysis Pro</strong><ButtonToggle value={settings().aaUsePro} onChange={(value) => void patch({ aaUsePro: value })} /></div>
     <div class="ms-status-strip"><strong>Artificial Analysis key</strong><KeyConnect store={props.store} onMessage={props.onMessage} /></div>
-    <div class="ms-status-strip"><strong>Verification history</strong><Button danger onClick={async () => { if (await props.ctx.dialogs.confirm({ title: "Clear verification history?", confirm: "Clear all" })) { await props.store.clearVerifications(); props.onMessage("Verification history cleared."); } }}>Clear history</Button></div>
+    <div class="ms-status-strip"><strong>Verification history</strong><button type="button" class="ms-btn ms-btn-danger" onClick={async () => { if (await props.ctx.dialogs.confirm({ title: "Clear verification history?", confirm: "Clear all" })) { await props.store.clearVerifications(); props.onMessage("Verification history cleared."); } }}>Clear history</button></div>
   </div>;
 }
 
@@ -346,14 +346,18 @@ document.head.append(css);
 const io = bridge();
 const mount = (host: HostState) => {
   document.getElementById("model-studio-boot")?.remove();
-  render(() => <App host={host} io={io} />, document.body);
+  render(() => (
+    <StudioBoundary area="Model Studio" copy={(text) => io.request("copy", { text })}>
+      <App host={host} io={io} />
+    </StudioBoundary>
+  ), document.body);
 };
 const initialHost = window.__MODEL_STUDIO_HOST__;
 if (initialHost) {
   mount(initialHost);
 } else void io.request("hostState").then((host) => {
     mount(host as HostState);
-}).catch((error) => {
-  document.body.textContent = error instanceof Error ? error.message : "Model Studio could not connect to OpenCode.";
+}).catch(() => {
+  document.body.textContent = "Model Studio could not connect to OpenCode.";
 });
 

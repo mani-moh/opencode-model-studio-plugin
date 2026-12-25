@@ -5,6 +5,7 @@ import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
 import type { ModelEndpointMode } from "../../shared/endpoints.js";
 import { isConfigZeroUnverified } from "../../shared/verification.js";
+import { stringArray, verificationMatches } from "../../shared/verification-arrays.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
 import { CcfpBadge, StyleBadge, VerificationBadge } from "./VerificationBadge.js";
@@ -47,6 +48,9 @@ export function ModelInspector(props: {
 
   const ref = () => modelRef(props.model);
   const verification = () => props.store.verifications[ref()];
+  const variants = createMemo(() => stringArray(props.model.variants));
+  const matches = createMemo(() => verificationMatches(verification()?.matches));
+  const reasons = createMemo(() => stringArray(verification()?.ccfp?.reasons));
   const progress = () => props.store.activeChecks[ref()];
   const isFav = () => props.store.favorites().includes(ref());
   const isCompared = () => props.store.compared().includes(ref());
@@ -62,11 +66,11 @@ export function ModelInspector(props: {
     lastRef = currentRef;
     const active = props.screen.composer.model();
     if (active?.providerID === m.providerID && active?.modelID === m.id && active.variant) {
-      const idx = (m.variants ?? []).indexOf(active.variant);
+      const idx = variants().indexOf(active.variant);
       setEffortIndex(idx >= 0 ? String(idx) : "");
     } else {
       const remembered = props.store.getModelEffort(currentRef);
-      const idx = remembered ? (m.variants ?? []).indexOf(remembered) : -1;
+      const idx = remembered ? variants().indexOf(remembered) : -1;
       setEffortIndex(idx >= 0 ? String(idx) : "");
     }
     setRawOpen(false);
@@ -198,7 +202,7 @@ export function ModelInspector(props: {
         ctx: props.ctx,
         session: props.session,
         screen: props.screen,
-        model: props.model,
+        model: { ...props.model, variants: variants() },
         variantIndex: effortIndex() === "" ? "" : Number(effortIndex()),
         store: props.store,
         beforeSelect: props.onBeforeSelect ?? props.onUsed,
@@ -226,7 +230,7 @@ export function ModelInspector(props: {
       const rec = await props.store.verifyModel(
         {
           ...props.model,
-          ...(effortIndex() !== "" ? { variant: (props.model.variants ?? [])[Number(effortIndex())] } : {}),
+          ...(effortIndex() !== "" ? { variant: variants()[Number(effortIndex())] } : {}),
         },
         "manual",
         method,
@@ -334,7 +338,7 @@ export function ModelInspector(props: {
                 onChange={(e) => setEffortIndex(e.currentTarget.value)}
               >
                 <option value="">Default</option>
-                <For each={props.model.variants ?? []}>
+                <For each={variants()}>
                   {(variant, idx) => <option value={String(idx())}>{variant}</option>}
                 </For>
               </select>
@@ -471,8 +475,8 @@ export function ModelInspector(props: {
                 <Show when={cf().errorMessage}>
                   <div style={{ "font-size": "11px", color: "var(--ms-danger-fg)" }}>{cf().errorMessage}</div>
                 </Show>
-                <Show when={!cf().errorMessage && cf().reasons.length > 0}>
-                  <div style={{ "font-size": "11px", color: "var(--ms-faint)" }}>{cf().reasons.join(" · ")}</div>
+                <Show when={!cf().errorMessage && reasons().length > 0}>
+                  <div style={{ "font-size": "11px", color: "var(--ms-faint)" }}>{reasons().join(" · ")}</div>
                 </Show>
               </div>
             )}
@@ -505,9 +509,9 @@ export function ModelInspector(props: {
             )}
           </Show>
 
-          <Show when={verification()?.matches?.length}>
+          <Show when={matches().length}>
             <div class="ms-prob-list">
-              <For each={verification()!.matches}>
+              <For each={matches()}>
                 {(m, idx) => {
                   const pct = m.probability != null ? m.probability * 100 : 0;
                   const isMismatchTop = idx() === 0 && verification()?.mismatch === "mismatch";

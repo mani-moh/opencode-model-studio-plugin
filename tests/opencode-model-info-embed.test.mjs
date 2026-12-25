@@ -4,6 +4,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { StudioStore, parseOptions } from "../dist/server/storage.js";
 
 const require = createRequire(import.meta.url);
 const root = path.join(import.meta.dirname, "..");
@@ -53,7 +54,11 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
         Message: { Connect(listener) { messageListener = listener; return { Disconnect() {} }; } },
       };
       if (name === "Server") return {
-        RpcAsync: async (_id, method, input, options) => { rpcCalls.push({ method, input, options }); return { ok: true, json: { ok: true, method } }; },
+        RpcAsync: async (_id, method, input, options) => {
+          rpcCalls.push({ method, input, options });
+          if (method === "catalog") return { ok: true, text: input.invalid ? "not-json" : JSON.stringify({ output: { models: [] } }) };
+          return { ok: true, json: { ok: true, method } };
+        },
         OnEvent: () => ({ Connect(listener) { serverEventListener = listener; } }),
       };
       if (name === "Sessions") return { Get: (id) => id === "s" ? session : null, Routed: () => session, RoutedChanged: { Connect() {} } };
@@ -88,7 +93,27 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   assert.deepEqual(setModelCalls, [["q", "other", undefined]]);
   assert.equal(posted.at(-1).payload.result, true);
 
+  for (const invalid of [false, true]) {
+    await messageListener("embed-1", { type: "studio-request", id: "r3", method: "rpc", input: { method: "catalog", input: { invalid } } });
+    await new Promise((resolve) => setImmediate(resolve));
+    const reply = posted.at(-1).payload;
+    if (invalid) assert.match(reply.error, /invalid server response/);
+    else assert.equal(JSON.stringify(reply.result), '{"models":[]}');
+  }
+
   assert.equal(typeof serverEventListener, "function");
   serverEventListener({ type: "providersUpdated", data: { providerID: "p" } });
   assert.equal(posted.at(-1).payload.type, "studio-event");
+});
+
+test("missing and malformed fingerprint reasons are normalized on read, save and import", async () => {
+  const ref = JSON.stringify(["p", "m"]);
+  const backend = { async get() { return { [ref]: { ccfp: { decision: "match" } } }; }, async set() {} };
+  const store = new StudioStore(backend, parseOptions({}));
+  assert.deepEqual((await store.listVerifications())[ref].ccfp.reasons, []);
+  const saved = await store.saveVerification(ref, { ccfp: { decision: "match", reasons: ["ok", null] } });
+  assert.deepEqual(saved.ccfp.reasons, ["ok"]);
+  const other = JSON.stringify(["p", "n"]);
+  await store.importVerifications({ [other]: { ccfp: { decision: "match", reasons: "bad" } } });
+  assert.deepEqual((await store.listVerifications())[other].ccfp.reasons, []);
 });

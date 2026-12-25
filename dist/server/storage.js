@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
+import { stringArray } from "../shared/verification-arrays.js";
 import { isEndpointMode } from "../shared/endpoints.js";
 import { modelRef } from "../shared/explorer.js";
 const SETTINGS_KEY = "studio:settings:v1";
@@ -214,7 +215,9 @@ function normalizeVerificationEntry(ref, raw) {
     const mismatch = raw.mismatch === "match" || raw.mismatch === "mismatch" || raw.mismatch === "low_confidence"
         ? raw.mismatch
         : classifyVerificationMismatch({ id: modelID }, topMatch, decision);
-    const ccfp = isRecord(raw.ccfp) && typeof raw.ccfp.decision === "string" ? raw.ccfp : undefined;
+    const ccfp = isRecord(raw.ccfp) && typeof raw.ccfp.decision === "string"
+        ? { ...raw.ccfp, reasons: stringArray(raw.ccfp.reasons) }
+        : undefined;
     const style = isRecord(raw.style) && typeof raw.style.decision === "string" ? raw.style : undefined;
     return {
         ref,

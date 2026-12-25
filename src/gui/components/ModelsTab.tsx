@@ -8,6 +8,7 @@ import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, type StudioClientState } from "../services/studioStore.js";
 import { CompareModal } from "./CompareModal.js";
 import { ModelInspector } from "./ModelInspector.js";
+import { StudioBoundary } from "./StudioBoundary.js";
 import { VerificationBadge } from "./VerificationBadge.js";
 
 const ROW_HEIGHT = 46;
@@ -943,7 +944,7 @@ export function ModelsTab(props: {
             {groupedMode() ? "Grouped" : "Group"}
           </button>
 
-          <Show when={(props.store.analysis()?.models.length ?? 0) > 0 && unmatchedGroups().length > 0}>
+          <Show when={(props.store.analysis()?.models?.length ?? 0) > 0 && unmatchedGroups().length > 0}>
             <button
               type="button"
               class="ms-btn ms-btn-sm"
@@ -1003,15 +1004,23 @@ export function ModelsTab(props: {
           </div>
         </Show>
 
-        <div class="ms-status-strip">
+        <div class="ms-status-strip" style={{ "flex-wrap": props.store.catalogError() ? "wrap" : "nowrap" }}>
           <span>
             Showing <strong>{displayModels().length.toLocaleString()}</strong>
             {groupedMode() ? ` unique (${models().length.toLocaleString()} routes)` : ""} of{" "}
-            {(props.store.catalog()?.models.length ?? 0).toLocaleString()} models ·{" "}
+            {(props.store.catalog()?.models?.length ?? 0).toLocaleString()} models ·{" "}
             {aaMatchedCount().toLocaleString()} AA matched ·{" "}
             {aaScoredCount().toLocaleString()} with Intelligence Index score
           </span>
-          <span>{props.store.catalogStatus()}</span>
+          <Show when={props.store.catalogError()} fallback={<span>{props.store.catalogStatus()}</span>}>
+            <span style={{ display: "flex", "align-items": "center", "flex-wrap": "wrap", gap: "8px", "white-space": "normal" }}>
+              <strong role="alert" style={{ color: "var(--ms-danger-fg)" }}>{props.store.catalogError()}</strong>
+              <button type="button" class="ms-btn ms-btn-sm" disabled={props.store.catalogLoading()}
+                onKeyDown={(e) => e.stopPropagation()} onClick={() => void props.store.loadCatalog(false, false, true)}>
+                Retry
+              </button>
+            </span>
+          </Show>
           <span role="status" class="ms-sr-only">
             {sortStatusText()}
           </span>
@@ -1107,7 +1116,7 @@ export function ModelsTab(props: {
                 fallback={
                   <tr>
                     <td colSpan={6} style={{ padding: "36px 16px", "text-align": "center", color: "var(--ms-muted)" }}>
-                      {props.store.catalogLoading() ? "Loading models…" : "No models match the active filters."}
+                      {props.store.catalogLoading() ? "Loading models…" : props.store.catalogError() ? null : "No models match the active filters."}
                     </td>
                   </tr>
                 }
@@ -1184,7 +1193,9 @@ export function ModelsTab(props: {
                                     +{group()!.routes.length - 1} routes
                                   </button>
                                 </Show>
-                                <VerificationBadge record={verification()} progress={checkProg()} compact />
+                                <ErrorBoundary fallback={<span class="ms-badge" title="Verification unavailable">—</span>}>
+                                  <VerificationBadge record={verification()} progress={checkProg()} compact />
+                                </ErrorBoundary>
                               </div>
                               <div class="ms-model-line2">
                                 <span class="ms-model-slug" title={`${model.providerID}/${model.id}`}>
@@ -1395,37 +1406,32 @@ export function ModelsTab(props: {
       {/* Right Slide-over Model Inspector */}
       <Show when={selectedModel()}>
         {(model) => (
-          <ErrorBoundary fallback={(error) => (
-            <aside class="ms-drawer" aria-label="Model inspector error">
-              <div class="ms-drawer-head"><strong>Inspector failed to render</strong>
-                <button type="button" class="ms-btn ms-btn-ghost ms-btn-icon" aria-label="Close inspector" onClick={() => setSelectedRef(null)}>✕</button>
-              </div>
-              <div class="ms-drawer-body"><pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{error instanceof Error ? `${error.name}: ${error.message}` : String(error)}</pre></div>
-            </aside>
-          )}>
-          <ModelInspector
-            ctx={props.ctx}
-            session={props.session}
-            screen={props.screen}
-            store={props.store}
-            model={model()}
-            onClose={() => setSelectedRef(null)}
-            onUsed={props.onUsed}
-            onBeforeSelect={props.onBeforeSelect}
-            onSelectFailed={props.onSelectFailed}
-          />
-          </ErrorBoundary>
+          <StudioBoundary area="Inspector" copy={(text) => props.ctx.system.copy(text)} onClose={() => setSelectedRef(null)}>
+            <ModelInspector
+              ctx={props.ctx}
+              session={props.session}
+              screen={props.screen}
+              store={props.store}
+              model={model()}
+              onClose={() => setSelectedRef(null)}
+              onUsed={props.onUsed}
+              onBeforeSelect={props.onBeforeSelect}
+              onSelectFailed={props.onSelectFailed}
+            />
+          </StudioBoundary>
         )}
       </Show>
 
       {/* Compare Modal Overlay */}
       <Show when={compareOpen()}>
-        <CompareModal
-          session={props.session}
-          store={props.store}
-          models={comparedModels()}
-          onClose={() => setCompareOpen(false)}
-        />
+        <StudioBoundary area="Model comparison" copy={(text) => props.ctx.system.copy(text)} onClose={() => setCompareOpen(false)}>
+          <CompareModal
+            session={props.session}
+            store={props.store}
+            models={comparedModels()}
+            onClose={() => setCompareOpen(false)}
+          />
+        </StudioBoundary>
       </Show>
 
       {/* Bulk AA Unmatched Queue Modal */}

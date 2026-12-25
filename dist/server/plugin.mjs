@@ -7541,6 +7541,11 @@ var SEED_STYLE_TEMPLATES = [
   }
 ];
 
+// dist/shared/verification-arrays.js
+function stringArray(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
+
 // dist/shared/aa-aliases.json
 var aa_aliases_default = {
   "mistral-small-2603": "mistral-small-4",
@@ -7788,7 +7793,7 @@ function normalizeVerificationEntry(ref, raw) {
   const decision = typeof raw.decision === "string" ? raw.decision : null;
   const topMatch = matches[0] && !INVALID_DUBIAS_LABELS.has(matches[0].label) ? matches[0] : label ? { label, model: label, probability } : null;
   const mismatch = raw.mismatch === "match" || raw.mismatch === "mismatch" || raw.mismatch === "low_confidence" ? raw.mismatch : classifyVerificationMismatch({ id: modelID }, topMatch, decision);
-  const ccfp = isRecord2(raw.ccfp) && typeof raw.ccfp.decision === "string" ? raw.ccfp : void 0;
+  const ccfp = isRecord2(raw.ccfp) && typeof raw.ccfp.decision === "string" ? { ...raw.ccfp, reasons: stringArray(raw.ccfp.reasons) } : void 0;
   const style = isRecord2(raw.style) && typeof raw.style.decision === "string" ? raw.style : void 0;
   return {
     ref,

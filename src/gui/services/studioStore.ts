@@ -54,6 +54,29 @@ const LEGACY_VERIFY_DB_KEY = "local-model-info:verification-db:v1";
 // fixed from that success (never sliding), then the next passive load refetches.
 const CATALOG_FRESH_MS = 300_000;
 
+// Both the full Hermes response and the decoded OpenCode columns arrive here.
+// Validate before publishing: Solid can render synchronously on setCatalog().
+function checkedCatalog(value: CatalogResponse): CatalogResponse {
+  if (!Array.isArray(value?.models)) throw new Error("Missing catalog rows");
+  const models = value.models.map((row) => {
+    if (typeof row?.id !== "string" || !row.id || typeof row.providerID !== "string" || !row.providerID) {
+      throw new Error("Invalid catalog identity");
+    }
+    if (!row.price || typeof row.price !== "object" || !row.limit || typeof row.limit !== "object") {
+      throw new Error("Missing catalog metadata");
+    }
+    if (typeof row.name === "string" && typeof row.provider === "string" && Array.isArray(row.variants)) return row;
+    return {
+      ...row,
+      name: typeof row.name === "string" ? row.name : row.id,
+      provider: typeof row.provider === "string" ? row.provider : row.providerID,
+      variants: Array.isArray(row.variants) ? row.variants : [],
+    };
+  });
+  const providers = Array.isArray(value.providers) ? value.providers.filter(p => typeof p?.id === "string") : [];
+  return { ...value, models, providers };
+}
+
 export function formatCount(value: number | null | undefined): string {
   return value == null ? "—" : Number(value).toLocaleString();
 }
@@ -79,6 +102,7 @@ export interface StudioClientState {
   readonly endpointRevision: () => number;
   readonly catalogLoading: () => boolean;
   readonly catalogStatus: () => string;
+  readonly catalogError: () => string;
   readonly analysis: () => AAResponse | null;
   readonly analysisLoading: () => boolean;
   readonly analysisStatus: () => string;
@@ -99,7 +123,7 @@ export interface StudioClientState {
   readonly enrichedModels: () => EnrichedModel[];
   readonly rankedModels: () => EnrichedModel[];
   readonly filteredModels: () => EnrichedModel[];
-  loadCatalog: (refresh?: boolean) => Promise<void>;
+  loadCatalog: (refresh?: boolean, catalogOnly?: boolean, force?: boolean) => Promise<void>;
   loadAnalysis: (refresh?: boolean) => Promise<void>;
   loadProviders: (refresh?: boolean) => Promise<void>;
   loadBridgeHealth: () => Promise<void>;
@@ -222,6 +246,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   const [endpointRevision, setEndpointRevision] = createSignal(0);
   const [catalogLoading, setCatalogLoading] = createSignal(false);
   const [catalogStatus, setCatalogStatus] = createSignal("Catalog ready");
+  const [catalogError, setCatalogError] = createSignal("");
   const [analysis, setAnalysis] = createSignal<AAResponse | null>(null);
   const [analysisLoading, setAnalysisLoading] = createSignal(false);
   const [analysisStatus, setAnalysisStatus] = createSignal("AA not loaded");
@@ -387,8 +412,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     await migrateLegacyVerificationsIfNeeded();
     try {
       const res = await client.verificationList({}, locationOpt);
-      if (res?.records && typeof res.records === "object") {
-        setVerifications(reconcile(res.records));
+      if (res?.records && typeof res.records === "object" && !Array.isArray(res.records)) {
+        const valid = Object.entries<VerificationRecord>(res.records).filter(([, record]) =>
+          record && typeof record === "object" && !Array.isArray(record));
+        setVerifications(reconcile(Object.fromEntries(valid)));
       }
     } catch {
       // ignore
@@ -466,26 +493,24 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     const signal = catalogController.signal;
     const seq = ++catalogSeq;
     setCatalogLoading(true);
-    setCatalogStatus(refresh ? "Refreshing provider API metadata…" : "Loading provider catalog…");
+    setCatalogError("");
+    if (!catalog()) setCatalogStatus(refresh ? "Refreshing provider API metadata…" : "Loading provider catalog…");
     try {
-      const updated = (await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal })) as CatalogResponse;
+      const result = await client.catalog({ refresh, ...(catalogOnly ? { catalogOnly: true } : {}) }, { ...locationOpt, signal });
       if (signal.aborted || seq !== catalogSeq) return;
+      const updated = checkedCatalog(result);
+      const available = new Set(updated.models.map(modelRef));
       catalogLoadedAt = catalogOnly ? 0 : Date.now();
       setCatalog(updated);
-      const available = new Set(updated.models.map(modelRef));
       setCompared((prev) => prev.filter((ref) => available.has(ref)));
       setCatalogStatus(
         `Updated ${new Date(updated.updatedAt).toLocaleTimeString()} · ${updated.models.length.toLocaleString()} models across ${updated.providers.length} providers`,
       );
-    } catch (error) {
+    } catch {
       if (!signal.aborted && seq === catalogSeq) {
-        console.warn("Model Studio catalog load failed", error);
         catalogLoadedAt = 0;
-        // Keep the success status when models are already loaded; a failed
-        // background refresh shouldn't claim metadata is broken.
-        if (!catalog()?.models?.length) {
-          setCatalogStatus("Metadata request failed — catalog models remain selectable.");
-        }
+        if (!catalog()) setCatalogStatus("");
+        setCatalogError(catalog() ? "Refresh failed. Showing the last loaded catalog." : "Could not load the model catalog.");
       }
     } finally {
       if (seq === catalogSeq) setCatalogLoading(false);
@@ -532,7 +557,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     setProvidersLoading(true);
     try {
       const res = (await client.providersList(refresh ? { refresh: true } : {}, locationOpt)) as ProvidersListResponse;
-      if (res?.providers) setProvidersData(res);
+      if (Array.isArray(res?.providers) && res.providers.every(p => typeof p?.id === "string")) setProvidersData(res);
     } catch {
       // ignore
     } finally {
@@ -1072,6 +1097,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     endpointRevision,
     catalogLoading,
     catalogStatus,
+    catalogError,
     analysis,
     analysisLoading,
     analysisStatus,
