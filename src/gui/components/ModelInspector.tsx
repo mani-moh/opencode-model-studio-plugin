@@ -62,11 +62,11 @@ export function ModelInspector(props: {
     lastRef = currentRef;
     const active = props.screen.composer.model();
     if (active?.providerID === m.providerID && active?.modelID === m.id && active.variant) {
-      const idx = m.variants.indexOf(active.variant);
+      const idx = (m.variants ?? []).indexOf(active.variant);
       setEffortIndex(idx >= 0 ? String(idx) : "");
     } else {
       const remembered = props.store.getModelEffort(currentRef);
-      const idx = remembered ? m.variants.indexOf(remembered) : -1;
+      const idx = remembered ? (m.variants ?? []).indexOf(remembered) : -1;
       setEffortIndex(idx >= 0 ? String(idx) : "");
     }
     setRawOpen(false);
@@ -226,7 +226,7 @@ export function ModelInspector(props: {
       const rec = await props.store.verifyModel(
         {
           ...props.model,
-          ...(effortIndex() !== "" ? { variant: props.model.variants[Number(effortIndex())] } : {}),
+          ...(effortIndex() !== "" ? { variant: (props.model.variants ?? [])[Number(effortIndex())] } : {}),
         },
         "manual",
         method,
@@ -334,7 +334,7 @@ export function ModelInspector(props: {
                 onChange={(e) => setEffortIndex(e.currentTarget.value)}
               >
                 <option value="">Default</option>
-                <For each={props.model.variants}>
+                <For each={props.model.variants ?? []}>
                   {(variant, idx) => <option value={String(idx())}>{variant}</option>}
                 </For>
               </select>

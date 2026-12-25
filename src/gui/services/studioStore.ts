@@ -295,13 +295,38 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     });
   });
 
+  // Only these filter fields affect ranking/scoring. Reading filters()
+  // directly in rankedModels made every keystroke/toggle re-run
+  // rankModels + task scoring + Pareto over the full catalog; this memo
+  // only notifies when a scoring input actually changes.
+  const scoringInputs = createMemo(
+    () => {
+      const f = filters();
+      return {
+        currency: f.currency || "USD",
+        benchmark: f.benchmark || DEFAULT_BENCHMARK,
+        scoreOrder: f.scoreOrder || "high",
+        taskPreset: f.taskPreset,
+        workload: workload(),
+      };
+    },
+    undefined,
+    {
+      equals: (a, b) =>
+        a.currency === b.currency &&
+        a.benchmark === b.benchmark &&
+        a.scoreOrder === b.scoreOrder &&
+        a.taskPreset === b.taskPreset &&
+        a.workload === b.workload,
+    },
+  );
+
   const rankedModels = createMemo<EnrichedModel[]>(() => {
-    const f = filters();
-    const wl = { ...workload(), currency: f.currency || "USD" };
-    const benchmark = f.benchmark || DEFAULT_BENCHMARK;
-    const ranked = rankModels(enrichedModels(), benchmark, f.scoreOrder || "high");
-    const scored = applyTaskScoring(ranked, f.taskPreset, wl);
-    return computeParetoFrontier(scored, wl, benchmark);
+    const inputs = scoringInputs();
+    const wl = { ...inputs.workload, currency: inputs.currency };
+    const ranked = rankModels(enrichedModels(), inputs.benchmark, inputs.scoreOrder);
+    const scored = applyTaskScoring(ranked, inputs.taskPreset, wl);
+    return computeParetoFrontier(scored, wl, inputs.benchmark);
   });
 
   const filteredModels = createMemo<EnrichedModel[]>(() => {

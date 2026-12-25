@@ -76,14 +76,14 @@ export function QuickSwitcher(props: {
     const cur = focusedItem();
     if (!cur) return;
     const saved = props.store.getModelEffort(cur.ref);
-    setEffort(saved && cur.model.variants.includes(saved) ? saved : "");
+    setEffort(saved && (cur.model.variants ?? []).includes(saved) ? saved : "");
   });
 
   async function applyItem(item: QuickItem) {
     if (applying()) return;
     setApplyingRef(item.ref);
     try {
-      const idx = effort() ? item.model.variants.indexOf(effort()) : -1;
+      const idx = effort() ? (item.model.variants ?? []).indexOf(effort()) : -1;
       const ok = await selectModelInComposer({
         ctx: props.ctx,
         session: props.session,

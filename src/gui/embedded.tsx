@@ -61,7 +61,7 @@ function decodeCompactCatalog(payload: any): any {
         contextSource: limitSources[columns.contextSource?.[index]] || "",
         outputSource: limitSources[columns.outputSource?.[index]] || "",
       },
-      ...(Array.isArray(variants[columns.variants?.[index]]) ? { variants: variants[columns.variants[index]] } : {}),
+      variants: Array.isArray(variants[columns.variants?.[index]]) ? variants[columns.variants[index]] : [],
     };
   }
   return { ...payload, models };

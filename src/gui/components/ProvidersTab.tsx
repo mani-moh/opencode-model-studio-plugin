@@ -79,6 +79,7 @@ export function ProvidersTab(props: {
   const [bulkText, setBulkText] = createSignal("");
 
   onMount(() => {
+    void props.store.loadProviders();
     void props.store.loadBridgeHealth();
   });
 
