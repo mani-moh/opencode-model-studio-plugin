@@ -7,6 +7,7 @@ export declare function normalizeModelId(id: string): string;
 export declare function sanitizeModelId(id: string): string;
 export declare function modelsURL(baseURL: string): URL;
 export interface EndpointModelsResponse {
+    readonly complete: boolean;
     readonly items: RawRemoteModel[];
     readonly headers: Record<string, string>;
     readonly extra: Record<string, unknown>;
@@ -50,6 +51,7 @@ export interface NativeModelSpec {
     readonly status: "alpha" | "beta" | "deprecated" | "active";
 }
 export interface DiscoveryOutput {
+    readonly complete: boolean;
     readonly nativeModels: NativeModelSpec[];
     readonly rawById: Map<string, RawRemoteModel>;
     readonly headers: Record<string, string>;
@@ -61,6 +63,7 @@ export declare function discoverAndEnrich(baseURL: string, options?: {
     readonly apiKey?: string;
     readonly headers?: Record<string, string>;
     readonly signal?: AbortSignal;
+    readonly providerID?: string;
     readonly displayStyle?: "slug" | "name";
     readonly secrets?: readonly string[];
 }): Promise<DiscoveryOutput>;

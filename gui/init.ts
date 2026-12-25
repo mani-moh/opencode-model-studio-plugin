@@ -401,7 +401,7 @@ module.exports = plugin.defineWindow((ctx) => {
           });
         }
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
-        if (input.method === "catalog" && message.catalogChunks === true) {
+        if (message.catalogChunks === true && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate"].includes(input.method)) {
           const text = typeof response.text === "string" && response.text.length
             ? response.text : JSON.stringify(response.json ?? response);
           postCatalog(embed, requestID, text);

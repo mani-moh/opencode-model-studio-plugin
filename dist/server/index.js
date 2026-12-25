@@ -443,6 +443,12 @@ const plugin = {
                 const bank = await store.removeStyleTemplate(input.id);
                 return { ok: true, bank };
             },
+            async quickTestList() {
+                return { records: await store.listQuickTests() };
+            },
+            async quickTestSave(input) {
+                return { record: await store.saveQuickTest(input) };
+            },
             settingsGet() {
                 return store.getSettings();
             },

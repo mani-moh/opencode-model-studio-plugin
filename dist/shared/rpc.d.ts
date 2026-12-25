@@ -734,6 +734,57 @@ export declare const StudioRpc: {
                 readonly type: "object";
             };
         };
+        readonly quickTestList: {
+            readonly input: {
+                readonly type: "object";
+                readonly properties: {};
+                readonly additionalProperties: false;
+            };
+            readonly output: {
+                readonly type: "object";
+            };
+        };
+        readonly quickTestSave: {
+            readonly input: {
+                readonly type: "object";
+                readonly properties: {
+                    readonly providerID: {
+                        readonly type: "string";
+                        readonly minLength: 1;
+                        readonly maxLength: 128;
+                    };
+                    readonly modelID: {
+                        readonly type: "string";
+                        readonly minLength: 1;
+                        readonly maxLength: 1024;
+                    };
+                    readonly status: {
+                        readonly type: "string";
+                        readonly enum: readonly ["success", "error"];
+                    };
+                    readonly completionTokens: {
+                        readonly type: "number";
+                    };
+                    readonly tokensPerSecond: {
+                        readonly type: "number";
+                    };
+                    readonly estimated: {
+                        readonly type: "boolean";
+                    };
+                    readonly httpStatus: {
+                        readonly type: "number";
+                    };
+                    readonly timeout: {
+                        readonly type: "boolean";
+                    };
+                };
+                readonly required: readonly ["providerID", "modelID", "status"];
+                readonly additionalProperties: false;
+            };
+            readonly output: {
+                readonly type: "object";
+            };
+        };
         readonly settingsGet: {
             readonly input: {
                 readonly type: "object";
@@ -764,6 +815,41 @@ export declare const StudioRpc: {
                     };
                     readonly providerDiscoverOverrides: {
                         readonly type: "object";
+                    };
+                    readonly providerVisibility: {
+                        readonly type: "object";
+                        readonly properties: {
+                            readonly providerID: {
+                                readonly type: "string";
+                                readonly minLength: 1;
+                                readonly maxLength: 128;
+                            };
+                            readonly hidden: {
+                                readonly type: "boolean";
+                            };
+                        };
+                        readonly required: readonly ["providerID", "hidden"];
+                        readonly additionalProperties: false;
+                    };
+                    readonly modelVisibility: {
+                        readonly type: "object";
+                        readonly properties: {
+                            readonly providerID: {
+                                readonly type: "string";
+                                readonly minLength: 1;
+                                readonly maxLength: 128;
+                            };
+                            readonly modelID: {
+                                readonly type: "string";
+                                readonly minLength: 1;
+                                readonly maxLength: 1024;
+                            };
+                            readonly hidden: {
+                                readonly type: "boolean";
+                            };
+                        };
+                        readonly required: readonly ["providerID", "modelID", "hidden"];
+                        readonly additionalProperties: false;
                     };
                     readonly aaMatch: {
                         readonly type: "object";

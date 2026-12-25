@@ -1,3 +1,4 @@
+import { readLimits, tierBudget } from "./model-limits.js";
 import { createHash } from "node:crypto";
 const sensitive = /api(?:key|token)|authorization|credential|secret|password|cookie|access(?:key|token)|refresh(?:key|token)|privatekey|headers|settings|^auth(?:entication|token|key)?$|^bearer$|^token$/i;
 const currencies = new Set(Intl.supportedValuesOf("currency"));
@@ -133,10 +134,15 @@ const metadataAllowlist = [
     "tool_call",
     "reasoning",
     "supported_parameters",
+    "recommended_api",
+    "recommendedApi",
     "api_type",
     "apiType",
     "endpoint",
     "endpoint_type",
+    "endpointType",
+    "supportedEndpoints",
+    "supportedEndpointTypes",
     "supported_endpoints",
     "supported_endpoint_types",
     "endpoints",
@@ -217,8 +223,13 @@ export function normalizeModel(model, provider, remote, secrets = [], options = 
         currency = "USD";
         source = "OpenCode catalog/config";
     }
-    const context = number(remote?.context_length ?? remote?.context_window ?? remote?.context_window_tokens);
-    const outputLimit = number(remote?.top_provider?.max_completion_tokens ?? remote?.max_completion_tokens ?? remote?.max_output_tokens);
+    const api = readLimits(remote);
+    const catalog = readLimits({ limit: model.limit });
+    const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);
+    const context = options.configured?.context ?? api.context ?? catalog.context;
+    const effectiveContext = tier ? Math.min(tier, context ?? tier, catalog.context ?? tier) : context;
+    const outputLimit = options.configured?.output ?? api.output ?? catalog.output;
+    const catalogSource = "OpenCode catalog/config (may include defaults)";
     const variantIds = (model.variants ?? []).map((variant) => variant.id);
     const redactor = redactorFor(secrets);
     const clean = (value) => redactText(value, redactor);
@@ -240,10 +251,11 @@ export function normalizeModel(model, provider, remote, secrets = [], options = 
         provider: clean(provider.name ?? model.providerID),
         price: { input, output, currency, source, unit: "per 1M tokens" },
         limit: {
-            context: context ?? number(model.limit?.context),
-            output: outputLimit ?? number(model.limit?.output),
-            contextSource: context === null ? "OpenCode catalog/config (may include defaults)" : "Provider API",
-            outputSource: outputLimit === null ? "OpenCode catalog/config (may include defaults)" : "Provider API",
+            context: effectiveContext ?? null,
+            output: outputLimit ? Math.min(outputLimit, effectiveContext ?? outputLimit) : null,
+            contextSource: tier && effectiveContext === tier ? "LiteRouter context tier" :
+                options.configured?.context || !api.context ? catalogSource : "Provider API",
+            outputSource: options.configured?.output || !api.output ? catalogSource : "Provider API",
         },
         variants: variantIds.map(clean),
         // Only the signals explorer.capabilities() reads ship; raw caps stay server-side.
@@ -286,6 +298,8 @@ export function compactCatalogModels(rows) {
         limitContext: [], limitOutput: [], contextSource: [], outputSource: [],
         capabilities: [], variants: [],
     };
+    if (rows.some(row => row.missingFromProvider))
+        columns.missingFromProvider = rows.map(row => !!row.missingFromProvider);
     let hasMetadata = false;
     const metadata = [];
     for (const row of rows) {
@@ -322,6 +336,49 @@ export function compactCatalogModels(rows) {
         columns,
         metadata: hasMetadata ? metadata : null,
     };
+}
+// A usable page is not necessarily an exhaustive inventory. Never infer removal
+// from a partial page, a truncated/filtered list, or an error envelope with data.
+export function completeModelList(raw, rows, response, url) {
+    if (response.status !== 200 || rows.length === 0 || rows.length > 15_000)
+        return false;
+    const ids = new Set();
+    for (const row of rows) {
+        if (!isPlainRecord(row) || typeof row.id !== "string" || !row.id || /[\u0000-\u001f\u007f\ufffd]/.test(row.id) || row.id.trim() !== row.id || ids.has(row.id))
+            return false;
+        ids.add(row.id);
+    }
+    const pageKey = /^(?:page.*|perpage|cursor.*|after.*|before.*|offset|limit|start|end|continuation.*|next.*|prev.*|firstid|lastid|pagination.*|links?|contentrange|totalpages|totalpagecount|remaining|filter.*)$/;
+    const keyOf = (key) => key.toLowerCase().replace(/[-_]/g, "");
+    for (const key of url.searchParams.keys())
+        if (pageKey.test(keyOf(key)))
+            return false;
+    function partial(fields, depth = 0) {
+        for (const [key, value] of Object.entries(fields)) {
+            const name = keyOf(key);
+            if (pageKey.test(name) && value != null && value !== "")
+                return true;
+            if (/^(?:hasmore.*|hasnext.*|hasprev.*|more|partial|ispartial|truncated|istruncated|incomplete|paginated)$/.test(name) && value !== false && value !== "false")
+                return true;
+            if (/^(?:complete|iscomplete|success|ok)$/.test(name) && value !== true && value !== "true")
+                return true;
+            if (/^(?:errors?|failure|failed)$/.test(name) && value && !(Array.isArray(value) && !value.length))
+                return true;
+            if (/^(?:total|totalcount|totalmodels|totalitems|totalrecords|count)$/.test(name) && value !== rows.length && value !== String(rows.length))
+                return true;
+            if (name === "code" && ![0, "0", 200, "200"].includes(value))
+                return true;
+            if (name === "status" && !["success", "ok", 200, "200"].includes(value))
+                return true;
+            if (["meta", "metadata"].includes(name) && isPlainRecord(value) && (depth >= 2 || partial(value, depth + 1)))
+                return true;
+        }
+        return false;
+    }
+    const headers = Object.fromEntries([...response.headers].map(([key, value]) => [key.replace(/^x-/i, ""), value]));
+    if (partial(headers))
+        return false;
+    return Array.isArray(raw) || (isPlainRecord(raw) && !("models" in raw && "data" in raw) && !partial(raw));
 }
 export async function fetchMetadata(target, signal) {
     const endpoint = new URL(target.baseURL);
@@ -395,6 +452,7 @@ export async function fetchMetadata(target, signal) {
         : {};
     const headers = Object.fromEntries([...response.headers].filter(([key]) => /^(?:x-)?(?:rate-?limit|quota)|^retry-after$/i.test(key)));
     return {
+        complete: completeModelList(raw, models, response, endpoint),
         models: models.slice(0, 15000).filter((model) => Boolean(model && typeof model.id === "string")),
         headers,
         extra,

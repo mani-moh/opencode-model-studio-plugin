@@ -14,6 +14,7 @@ export interface ModelLimit {
 }
 
 export interface CatalogModel {
+  readonly missingFromProvider?: boolean;
   readonly endpoint?: import("./endpoints.js").ModelEndpointInfo;
   readonly id: string;
   readonly providerID: string;
@@ -68,6 +69,7 @@ export interface CompactCatalogResponse {
     readonly limitSources: readonly string[];
   };
   readonly columns: {
+    readonly missingFromProvider?: boolean[];
     readonly provider: readonly number[];
     readonly providerName: readonly number[];
     readonly id: readonly string[];
@@ -140,6 +142,7 @@ export interface AAMatchResult {
 export type TaskPreset = "" | "coding" | "reasoning" | "fast" | "budget";
 
 export interface EnrichedModel extends CatalogModel {
+  readonly externalBenchmark?: { readonly id: string; readonly scores: Readonly<Record<string, number>> };
   readonly analysis?: AAModelRecord;
   readonly matchMethod?: string;
   readonly matchConfidence?: number;
@@ -404,7 +407,21 @@ export interface VerificationRecord {
   readonly history?: VerificationHistoryEntry[];
 }
 
+export interface QuickTestRecord {
+  readonly providerID: string;
+  readonly modelID: string;
+  readonly status: "success" | "error";
+  readonly completionTokens?: number;
+  readonly tokensPerSecond?: number;
+  readonly estimated?: boolean;
+  readonly httpStatus?: number;
+  readonly timeout?: boolean;
+  readonly checkedAt: number;
+}
+
 export interface StudioSettings {
+  readonly hiddenProviderIDs?: string[];
+  readonly hiddenModelRefs?: string[];
   readonly aaUsePro: boolean;
   readonly universalReasoningEfforts: boolean;
   readonly defaultProviderScope: ConfigScope;
@@ -421,7 +438,9 @@ export interface AAMatchPatch {
   readonly id: string;
 }
 
-export type SettingsUpdatePatch = Partial<Omit<StudioSettings, "aaMatches">> & {
+export type SettingsUpdatePatch = Partial<Omit<StudioSettings, "aaMatches" | "hiddenProviderIDs" | "hiddenModelRefs">> & {
+  readonly providerVisibility?: { readonly providerID: string; readonly hidden: boolean };
+  readonly modelVisibility?: { readonly providerID: string; readonly modelID: string; readonly hidden: boolean };
   readonly aaMatch?: AAMatchPatch;
   readonly aaMatchBatch?: readonly AAMatchPatch[];
 };

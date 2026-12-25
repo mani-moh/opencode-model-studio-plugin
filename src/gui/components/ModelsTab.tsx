@@ -1,7 +1,6 @@
 import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
-import { DEFAULT_BENCHMARK, capabilities, collectUnmatchedGroups, groupModelsByCanonical, metrics, modelRef, toCSV } from "../../shared/explorer.js";
-import { StudioRpc } from "../../shared/rpc.js";
+import { DEFAULT_BENCHMARK, capabilities, collectUnmatchedGroups, formatBenchmarkLabel, groupModelsByCanonical, metrics, modelRef, toCSV } from "../../shared/explorer.js";
 import type { EnrichedModel, ExplorerFilters, TaskPreset } from "../../shared/types.js";
 import { isConfirmedFreeModel } from "../../shared/verification.js";
 import { selectModelInComposer } from "../services/selection.js";
@@ -13,15 +12,31 @@ import { VerificationBadge } from "./VerificationBadge.js";
 
 const ROW_HEIGHT = 46;
 const OVERSCAN = 12;
-const QUICK_TEST_PROMPT = "Reply with exactly OK.";
-const QUICK_TEST_MAX_OUTPUT_TOKENS = 12;
-// Provider cold starts and reasoning models can exceed the old 15s client deadline.
-// Match the bridge: 240s request + worker startup/teardown + transport headroom.
-const QUICK_TEST_TIMEOUT_MS = 270_000;
 
-type QuickTestResult =
-  | { readonly status: "running"; readonly text?: never }
-  | { readonly status: "success" | "error"; readonly text: string };
+const benchmarkDownloads = [
+  { name: "Open LLM Leaderboard", url: "https://huggingface.co/datasets/open-llm-leaderboard/contents/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet" },
+  { name: "LiveBench", url: "https://livebench.ai/data/20261216/table.csv" },
+];
+
+function QuickTestResult(props: { result: NonNullable<StudioClientState["quickTestResults"][string]> }) {
+  const summary = () => {
+    const { status, tokensPerSecond, httpStatus } = props.result;
+    if (status === "running") return "…";
+    if (status === "error") return httpStatus ? `✕ ${httpStatus}` : "✕ Fail";
+    if (tokensPerSecond == null) return "✓ OK";
+    const rate = tokensPerSecond >= 1000 ? `${Math.round(tokensPerSecond / 1000)}k` : Math.round(tokensPerSecond);
+    return `✓ ${rate} t/s`;
+  };
+  const detail = () => {
+    const { status, text, checkedAt, unsaved } = props.result;
+    const label = status === "success" ? "Passed" : status === "error" ? "Failed" : "Running";
+    return [label, text, checkedAt && `Last checked: ${new Date(checkedAt).toLocaleString()}`, unsaved && "Not saved"].filter(Boolean).join(" · ");
+  };
+  return <span class="ms-quick-test-result" data-status={props.result.status} title={detail()}>
+    <span aria-hidden="true">{summary()}{props.result.unsaved ? "*" : ""}</span>
+    <span class="ms-sr-only">{detail()}</span>
+  </span>;
+}
 
 function formatCompactContext(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -61,7 +76,9 @@ export function ModelsTab(props: {
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewportHeight, setViewportHeight] = createSignal(560);
   const [sortStatusText, setSortStatusText] = createSignal("");
-  const [quickTestResults, setQuickTestResults] = createSignal<Record<string, QuickTestResult>>({});
+  const [benchmarkBusy, setBenchmarkBusy] = createSignal(false);
+  const [benchmarkNotice, setBenchmarkNotice] = createSignal("");
+  const hiddenRefs = createMemo(() => new Set(props.store.settings().hiddenModelRefs ?? []));
 
   let tableWrapEl: HTMLDivElement | undefined;
   let searchEl: HTMLInputElement | undefined;
@@ -100,50 +117,31 @@ export function ModelsTab(props: {
   // Keep the quick test available for both server types when that client exists.
   const quickTestAvailable = () => typeof props.session.server.client?.rpc === "function";
 
-  async function runQuickTest(model: EnrichedModel) {
-    const ref = modelRef(model);
-    const controller = new AbortController();
-    const started = Date.now();
-    const timer = setTimeout(() => controller.abort(), QUICK_TEST_TIMEOUT_MS);
-    setQuickTestResults((previous) => ({ ...previous, [ref]: { status: "running" } }));
+  const benchmarkLabel = () => formatBenchmarkLabel(benchmark());
+  const external = () => benchmark().startsWith("external:");
+  function selectBenchmark(key: string) {
+    patchFilter({ benchmark: key, sort: "score", sortDirection: "desc", version: undefined, matched: undefined, taskPreset: undefined });
+  }
+
+  async function changeBenchmarks(file?: File) {
+    setBenchmarkBusy(true);
+    setBenchmarkNotice("");
     try {
-      const rpcClient = props.session.server.client.rpc(StudioRpc) as any;
-      const result = await rpcClient.generateText(
-        {
-          prompt: QUICK_TEST_PROMPT,
-          maxOutputTokens: QUICK_TEST_MAX_OUTPUT_TOKENS,
-          model: { providerID: model.providerID, id: model.id },
-        },
-        { location: { directory: props.session.directory }, signal: controller.signal },
-      );
-      if (result?.ok === true && typeof result.text === "string") {
-        const metrics = result.metrics;
-        const completionTokens = Number.isFinite(metrics?.completionTokens)
-          ? Math.max(0, metrics.completionTokens)
-          : Math.max(1, Math.ceil(result.text.length / 4));
-        const elapsedSeconds = Math.max(0.001, (Date.now() - started) / 1000);
-        const tokensPerSecond = Number.isFinite(metrics?.tokensPerSecond)
-          ? metrics.tokensPerSecond
-          : completionTokens / elapsedSeconds;
-        const source = metrics?.tokenCountSource === "estimated" ? "estimated tokens" : "tokens";
-        setQuickTestResults((previous) => ({
-          ...previous,
-          [ref]: { status: "success", text: `${completionTokens} ${source} · ${Math.round(tokensPerSecond)} t/s avg` },
-        }));
-      } else {
-        const status = Number.isFinite(result?.error?.status) ? `HTTP ${result.error.status}: ` : "";
-        const detail = typeof result?.error?.detail === "string"
-          ? result.error.detail
-          : "The selected model did not complete the quick test.";
-        setQuickTestResults((previous) => ({ ...previous, [ref]: { status: "error", text: `${status}${detail}` } }));
-      }
+      if (file) await props.store.importBenchmarks(file);
+      else await props.store.clearBenchmarks();
     } catch {
-      const detail = controller.signal.aborted
-        ? `Timed out after ${QUICK_TEST_TIMEOUT_MS / 1000}s. No fallback model was tried.`
-        : "Quick test request failed before a provider response. Check Studio and gateway status.";
-      setQuickTestResults((previous) => ({ ...previous, [ref]: { status: "error", text: detail } }));
+      setBenchmarkNotice(file ? "Could not import the file. Check its format and score columns." : "Could not clear benchmarks.");
     } finally {
-      clearTimeout(timer);
+      setBenchmarkBusy(false);
+    }
+  }
+
+  async function copyDownload(source: typeof benchmarkDownloads[number]) {
+    try {
+      const copied: unknown = await props.ctx.system.copy(source.url);
+      setBenchmarkNotice(copied === false ? "Copy failed." : `${source.name} link copied.`);
+    } catch {
+      setBenchmarkNotice("Copy failed.");
     }
   }
 
@@ -223,6 +221,11 @@ export function ModelsTab(props: {
     return models().find((m) => modelRef(m) === ref) ?? props.store.rankedModels().find((m) => modelRef(m) === ref) ?? null;
   });
 
+  // A hidden selection must not reopen its inspector when hidden rows return.
+  createEffect(() => {
+    if (selectedRef() && !selectedModel()) setSelectedRef(null);
+  });
+
   const comparedModels = createMemo(() => {
     const refs = new Set(props.store.compared());
     return props.store.rankedModels().filter((m) => refs.has(modelRef(m)));
@@ -230,7 +233,7 @@ export function ModelsTab(props: {
 
   const providerOptions = createMemo(() => {
     const map = new Map<string, { id: string; name: string; count: number }>();
-    for (const m of props.store.catalog()?.models ?? []) {
+    for (const m of props.store.visibleModels()) {
       const existing = map.get(m.providerID);
       if (existing) existing.count++;
       else map.set(m.providerID, { id: m.providerID, name: m.provider || m.providerID, count: 1 });
@@ -247,7 +250,7 @@ export function ModelsTab(props: {
     }
     return [...set].map((id) => ({
       id,
-      label: id.replace(/^artificial_analysis_|^aa_/, "").replaceAll("_", " "),
+      label: formatBenchmarkLabel(id),
     }));
   });
 
@@ -261,7 +264,7 @@ export function ModelsTab(props: {
 
   const currencyOptions = createMemo(() => {
     const set = new Set<string>(["USD"]);
-    for (const m of props.store.catalog()?.models ?? []) {
+    for (const m of props.store.visibleModels()) {
       if (m.price.currency) set.add(m.price.currency);
     }
     return [...set].sort();
@@ -269,12 +272,16 @@ export function ModelsTab(props: {
 
   // Verification badges render on first paint here; load records when this tab mounts
   // (previously eager in the store). Subsequent updates arrive via push events.
-  onMount(() => { void props.store.loadVerifications(); });
+  onMount(() => {
+    void props.store.loadVerifications();
+    void props.store.loadQuickTests();
+  });
 
   // Reset scroll ONLY when search/filter/sort criteria change — NEVER when verifications or metadata arrive.
   createEffect(() => {
     void filters();
     void workload();
+    void props.store.showHiddenModels();
     if (tableWrapEl) {
       tableWrapEl.scrollTop = 0;
       setScrollTop(0);
@@ -304,7 +311,7 @@ export function ModelsTab(props: {
 
   async function useRowModel(target: EnrichedModel) {
     const ref = modelRef(target);
-    if (applyingRef()) return;
+    if (applyingRef() || target.missingFromProvider) return;
     setApplyingRef(ref);
     try {
       await selectModelInComposer({
@@ -343,12 +350,12 @@ export function ModelsTab(props: {
   }
 
   function applyPreset(preset: "all" | "free" | "verified" | "mismatch" | "intel" | "value" | "coding" | "math" | "fast" | "context") {
-    const base: ExplorerFilters = { currency: currency(), benchmark: DEFAULT_BENCHMARK };
+    const base: ExplorerFilters = { currency: currency(), benchmark: benchmark() };
     if (preset === "all") props.store.setFilters({ ...base, sort: "name" });
     else if (preset === "free") props.store.setFilters({ ...base, freeOnly: true, sort: "score" });
     else if (preset === "verified") props.store.setFilters({ ...base, verification: "verified", sort: "score" });
     else if (preset === "mismatch") props.store.setFilters({ ...base, verification: "mismatch", sort: "name" });
-    else if (preset === "intel") props.store.setFilters({ ...base, sort: "score", matched: "scored" });
+    else if (preset === "intel") props.store.setFilters({ ...base, benchmark: DEFAULT_BENCHMARK, sort: "score", matched: "scored" });
     else if (preset === "value") props.store.setFilters({ ...base, sort: "costPerPoint", sortDirection: "asc", matched: "scored" });
     else if (preset === "coding" && codingBenchmark()) props.store.setFilters({ ...base, benchmark: codingBenchmark()!, sort: "score", matched: "scored" });
     else if (preset === "math" && mathBenchmark()) props.store.setFilters({ ...base, benchmark: mathBenchmark()!, sort: "score", matched: "scored" });
@@ -394,7 +401,7 @@ export function ModelsTab(props: {
 
   function handleTableKeyDown(e: KeyboardEvent) {
     const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) return;
+    if (target?.closest("button, input, select, textarea, summary")) return;
     const list = displayModels();
     if (!list.length) return;
 
@@ -429,6 +436,7 @@ export function ModelsTab(props: {
     const activeRow = list[focusedIndex()];
     if (!activeRow) return;
     if (e.key === "Enter" && e.shiftKey) {
+      if (activeRow.missingFromProvider) return;
       e.preventDefault();
       void selectModelInComposer({
         ctx: props.ctx,
@@ -448,7 +456,7 @@ export function ModelsTab(props: {
     } else if (e.key === "c") {
       e.preventDefault();
       props.store.toggleCompare(modelRef(activeRow));
-    } else if (e.key === "v") {
+    } else if (e.key === "v" && !activeRow.missingFromProvider) {
       e.preventDefault();
       void props.store.verifyModel(activeRow, "manual").catch(() => {});
     }
@@ -459,10 +467,9 @@ export function ModelsTab(props: {
     Object.values(props.store.verifications).filter((r) => r.mismatch === "mismatch").length,
   );
   const aaMatchedCount = createMemo(() => props.store.rankedModels().filter((m) => m.analysis).length);
-  const aaScoredCount = createMemo(() => props.store.rankedModels().filter((m) => {
-    const score = m.analysis?.evaluations?.[DEFAULT_BENCHMARK];
-    return typeof score === "number" && Number.isFinite(score);
-  }).length);
+  const scoredCount = createMemo(() => props.store.rankedModels().filter((m) =>
+    metrics(m, undefined, benchmark()).score != null,
+  ).length);
 
   // Debounce the search box (150ms) so typing doesn't refilter on every keystroke.
   const [searchInput, setSearchInput] = createSignal(filters().query ?? "");
@@ -610,12 +617,16 @@ export function ModelsTab(props: {
               type="button"
               class="ms-chip-btn"
               aria-pressed={Boolean(filters().paretoOnly)}
-              title="Only models on the price-vs-intelligence Pareto frontier"
+              title="Only models on the price-vs-score Pareto frontier"
               onClick={() => patchFilter({ paretoOnly: !filters().paretoOnly, sort: !filters().paretoOnly ? "score" : filters().sort })}
             >
               ✦ Pareto
             </button>
           </div>
+          <label class="ms-visibility-toggle">
+            <input type="checkbox" checked={props.store.showHiddenModels()} onChange={(e) => props.store.setShowHiddenModels(e.currentTarget.checked)} />
+            Show hidden models ({props.store.hiddenModelCount().toLocaleString()})
+          </label>
           <div style={{ "margin-top": "8px", "font-size": "10.5px", color: "var(--ms-muted)", "font-weight": 600 }}>
             Smart Rank (composite)
           </div>
@@ -786,21 +797,52 @@ export function ModelsTab(props: {
         </div>
 
         <div class="ms-filter-group">
-          <div class="ms-filter-heading">Artificial Analysis</div>
+          <div class="ms-filter-heading">Benchmarks</div>
           <label class="ms-field-label">
             <span>Benchmark</span>
             <select
               class="ms-select"
-              aria-label="AA benchmark"
+              aria-label="Benchmark index"
               value={benchmark()}
-              onChange={(e) => patchFilter({ benchmark: e.currentTarget.value })}
+              onChange={(e) => selectBenchmark(e.currentTarget.value)}
             >
-              <For each={benchmarkOptions()}>{(b) => <option value={b.id}>{b.label}</option>}</For>
+              <Show when={props.store.externalIndexes().length}>
+                <optgroup label="Imported scores">
+                  <For each={props.store.externalIndexes()}>{(b) => <option value={b.key} selected={benchmark() === b.key}>{b.label} ({b.count.toLocaleString()})</option>}</For>
+                </optgroup>
+              </Show>
+              <optgroup label="Artificial Analysis">
+                <For each={benchmarkOptions()}>{(b) => <option value={b.id} selected={benchmark() === b.id}>{b.label}</option>}</For>
+              </optgroup>
             </select>
           </label>
+          <details class="ms-import-benchmarks">
+            <summary>Import benchmark scores</summary>
+            <p>Choose one dataset at a time. Imports replace the previous file and are saved on this device when possible.</p>
+            <p>Use CSV or JSON with a model or fullname field and numeric columns such as Average. You can also import the archived Hugging Face Open LLM Leaderboard snapshot (4,576 rows, Parquet) or LiveBench CSV (CC BY 4.0).</p>
+            <For each={benchmarkDownloads}>{(source) => (
+              <button type="button" class="ms-btn ms-btn-sm" title={source.url} onClick={() => void copyDownload(source)}>Copy {source.name} link</button>
+            )}</For>
+            <label class="ms-field-label">
+              Import CSV, JSON or Parquet
+              <input type="file" accept=".csv,.json,.parquet,text/csv,application/json" disabled={benchmarkBusy()}
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0];
+                  e.currentTarget.value = "";
+                  if (file) void changeBenchmarks(file);
+                }} />
+            </label>
+            <Show when={props.store.externalIndexes().length}>
+              <button type="button" class="ms-btn ms-btn-sm" disabled={benchmarkBusy()} onClick={() => void changeBenchmarks()}>Clear imported scores</button>
+            </Show>
+          </details>
+          <div role="status" class="ms-benchmark-status">
+            {benchmarkBusy() ? "Updating scores…" : props.store.benchmarkStatus()}
+            <Show when={benchmarkNotice()}><div>{benchmarkNotice()}</div></Show>
+          </div>
           <div class="ms-field-row">
             <label class="ms-field-label">
-              <span>Version</span>
+              <span>AA version</span>
               <select
                 class="ms-select"
                 aria-label="AA index version"
@@ -815,15 +857,15 @@ export function ModelsTab(props: {
               <span>Coverage</span>
               <select
                 class="ms-select"
-                aria-label="AA coverage"
+                aria-label="Benchmark coverage and AA matches"
                 value={filters().matched ?? ""}
                 onChange={(e) => patchFilter({ matched: e.currentTarget.value as ExplorerFilters["matched"] })}
               >
                 <option value="">All</option>
-                <option value="yes">Matched</option>
-                <option value="scored">Matched (Scored)</option>
-                <option value="unscored">Matched (Unscored)</option>
-                <option value="no">Unmatched</option>
+                <option value="yes">AA matched</option>
+                <option value="scored">Has score</option>
+                <option value="unscored">No score</option>
+                <option value="no">AA unmatched</option>
               </select>
             </label>
           </div>
@@ -841,7 +883,7 @@ export function ModelsTab(props: {
               />
             </label>
             <label class="ms-field-label">
-              <span>Min tok/s</span>
+              <span>Min AA tok/s</span>
               <input
                 type="number"
                 inputmode="decimal"
@@ -952,7 +994,7 @@ export function ModelsTab(props: {
             <option value="input">Sort: Input price ↑</option>
             <option value="output">Sort: Output price ↑</option>
             <option value="context">Sort: Context ↓</option>
-            <option value="score">Sort: AA Score ↓</option>
+            <option value="score">Sort: {benchmarkLabel()} ↓</option>
             <option value="speed">Sort: AA Speed ↓</option>
             <option value="latency">Sort: AA Latency ↑</option>
             <option value="taskCost">Sort: Est. task cost ↑</option>
@@ -989,7 +1031,7 @@ export function ModelsTab(props: {
         <Show when={filters().paretoOnly && paretoPoints().length > 1}>
           <div class="ms-status-strip" style={{ "flex-direction": "column", "align-items": "stretch", gap: "4px" }}>
             <div style={{ display: "flex", "justify-content": "space-between", "font-size": "11px" }}>
-              <strong>✦ Pareto Frontier ({paretoPoints().length} non-dominated models — Cost vs Score)</strong>
+              <strong>✦ Pareto Frontier ({paretoPoints().length} non-dominated models — Cost vs {benchmarkLabel()})</strong>
               <span style={{ color: "var(--ms-muted)" }}>Click a point to inspect</span>
             </div>
             {(() => {
@@ -1034,9 +1076,9 @@ export function ModelsTab(props: {
           <span>
             Showing <strong>{displayModels().length.toLocaleString()}</strong>
             {groupedMode() ? ` unique (${models().length.toLocaleString()} routes)` : ""} of{" "}
-            {(props.store.catalog()?.models?.length ?? 0).toLocaleString()} models ·{" "}
-            {aaMatchedCount().toLocaleString()} AA matched ·{" "}
-            {aaScoredCount().toLocaleString()} with Intelligence Index score
+            {props.store.visibleModels().length.toLocaleString()} models ·{" "}
+            {scoredCount().toLocaleString()} with {benchmarkLabel()} score ·{" "}
+            {aaMatchedCount().toLocaleString()} AA matched
           </span>
           <Show when={props.store.catalogError()} fallback={<span>{props.store.catalogStatus()}</span>}>
             <span style={{ display: "flex", "align-items": "center", "flex-wrap": "wrap", gap: "8px", "white-space": "normal" }}>
@@ -1062,7 +1104,7 @@ export function ModelsTab(props: {
         >
           <table class="ms-table ms-model-table" aria-rowcount={displayModels().length}>
             <caption id="ms-models-caption" class="ms-sr-only">
-              Models catalog with pricing, context limits, Artificial Analysis benchmarks, and Dubias verification
+              Models catalog with pricing, context limits, {benchmarkLabel()} scores, and Dubias verification
             </caption>
             <colgroup>
               <col />
@@ -1133,7 +1175,7 @@ export function ModelsTab(props: {
                     aria-description="Sortable"
                     onClick={() => toggleSort("score", true)}
                   >
-                    <span>Intelligence</span>
+                    <span class="ms-score-heading" title={benchmarkLabel()}>{benchmark() === DEFAULT_BENCHMARK ? "Intelligence" : benchmarkLabel()}</span>
                     <svg class="ms-sort-icon" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
                       <path fill="currentColor" d="M6 3L2.5 7.5h7L6 3z" />
                     </svg>
@@ -1174,7 +1216,8 @@ export function ModelsTab(props: {
                     const verification = () => props.store.verifications[rowRef];
                     const checkProg = () => props.store.activeChecks[rowRef];
                     const caps = capabilities(model);
-                    const aaScore = metrics(model, undefined, benchmark()).score;
+                    const score = () => metrics(model, undefined, benchmark()).score;
+                    const result = () => props.store.quickTestResults[rowRef];
                     const group = () => (groupedMode() ? groupByRepRef().get(rowRef) : undefined);
                     const isExpanded = () => Boolean(group() && expandedGroupKey() === group()!.key);
                     const initials = model.provider
@@ -1211,7 +1254,7 @@ export function ModelsTab(props: {
                                   <span class="ms-badge ms-badge-success">Free</span>
                                 </Show>
                                 <Show when={model.isParetoOptimal}>
-                                  <span class="ms-badge ms-badge-info" title="Pareto-optimal price vs intelligence">✦</span>
+                                  <span class="ms-badge ms-badge-info" title="Pareto-optimal price vs benchmark score">✦</span>
                                 </Show>
                                 <Show when={(group()?.routes.length ?? 0) > 1}>
                                   <button
@@ -1231,15 +1274,10 @@ export function ModelsTab(props: {
                                   <VerificationBadge record={verification()} progress={checkProg()} compact />
                                 </ErrorBoundary>
                               </div>
-                              <Show when={quickTestResults()[rowRef]?.text}>
-                                {(text) => (
-                                  <div class="ms-quick-test-result" classList={{ "is-error": quickTestResults()[rowRef]?.status === "error" }}
-                                    title={text()} role={quickTestResults()[rowRef]?.status === "error" ? "alert" : "status"}>
-                                    {text()}
-                                  </div>
-                                )}
-                              </Show>
                               <div class="ms-model-line2">
+                                <Show when={model.missingFromProvider || hiddenRefs().has(rowRef)}>
+                                  <span class="ms-hidden-model">{model.missingFromProvider ? "No longer listed" : "Hidden"}</span>
+                                </Show>
                                 <span class="ms-model-slug" title={`${model.providerID}/${model.id}`}>
                                   {model.providerID}/{model.id}
                                 </span>
@@ -1265,7 +1303,7 @@ export function ModelsTab(props: {
                         </td>
                         <td>
                           <Show
-                            when={model.analysis}
+                            when={score() != null || (!external() && model.analysis)}
                             fallback={<span style={{ color: "var(--ms-faint)" }}>—</span>}
                           >
                             <div class="ms-score-line">
@@ -1283,7 +1321,7 @@ export function ModelsTab(props: {
                                 </span>
                               </Show>
                               <span style={{ "font-weight": 600 }}>
-                                {aaScore == null ? "—" : formatCount(aaScore)}
+                                {formatCount(score())}
                               </span>
                             </div>
                             <div class="ms-score-line">
@@ -1292,7 +1330,7 @@ export function ModelsTab(props: {
                                   #{model.rank}
                                 </span>
                               </Show>
-                              <Show when={model.analysis?.speed != null}>
+                              <Show when={!external() && model.analysis?.speed != null}>
                                 <span style={{ "font-size": "11px", color: "var(--ms-muted)" }}>
                                   {formatCount(model.analysis!.speed)} t/s
                                 </span>
@@ -1302,18 +1340,21 @@ export function ModelsTab(props: {
                         </td>
                         <td style={{ "text-align": "right" }} onClick={(e) => e.stopPropagation()}>
                           <div class="ms-row-actions">
-                            <Show when={quickTestAvailable()}>
+                            <Show when={quickTestAvailable() && !model.missingFromProvider}>
                               <button
                                 type="button"
                                 class="ms-btn ms-btn-ghost ms-btn-sm"
                                 aria-label={`Quick test ${model.name}`}
                                 title="Send one tiny, output-capped request to this exact model"
-                                disabled={quickTestResults()[rowRef]?.status === "running"}
-                                onClick={() => void runQuickTest(model)}
+                                disabled={result()?.status === "running"}
+                                onClick={() => void props.store.runQuickTest(model)}
                               >
-                                {quickTestResults()[rowRef]?.status === "running" ? "…" : "Test"}
+                                {result()?.status === "running" ? "…" : "Test"}
                               </button>
                             </Show>
+                            <span role="status" class="ms-test-status">
+                              <Show when={result()}>{(r) => <QuickTestResult result={r()} />}</Show>
+                            </span>
                             <button
                               type="button"
                               class="ms-btn ms-btn-ghost ms-btn-sm"
@@ -1342,7 +1383,7 @@ export function ModelsTab(props: {
                             <button
                               type="button"
                               class="ms-btn ms-btn-sm ms-btn-primary"
-                              disabled={applyingRef() !== null}
+                              disabled={Boolean(model.missingFromProvider) || applyingRef() !== null}
                               aria-label={applyingRef() === rowRef ? "Applying…" : undefined}
                               onClick={() => void useRowModel(model)}
                             >
@@ -1362,7 +1403,7 @@ export function ModelsTab(props: {
                                 {(route) => (
                                   <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "font-size": "11.5px", padding: "3px 6px", "border-radius": "4px", border: "1px solid var(--ms-border)" }}>
                                     <span style={{ "font-family": "var(--ms-font-mono)" }}>
-                                      <strong>{route.providerID}</strong>/{route.id}
+                                      <strong>{route.providerID}</strong>/{route.id}{route.missingFromProvider ? " · No longer listed" : hiddenRefs().has(modelRef(route)) ? " · Hidden" : ""}
                                     </span>
                                     <span style={{ color: "var(--ms-muted)" }}>
                                       In {formatPrice(route.price.input, route.price.currency)} · Out {formatPrice(route.price.output, route.price.currency)}
@@ -1374,7 +1415,7 @@ export function ModelsTab(props: {
                                       <button
                                         type="button"
                                         class="ms-btn ms-btn-primary ms-btn-sm"
-                                        disabled={applyingRef() !== null}
+                                        disabled={Boolean(route.missingFromProvider) || applyingRef() !== null}
                                         onClick={() => void useRowModel(route)}
                                       >
                                         {applyingRef() === modelRef(route) ? "Applying…" : "Use"}

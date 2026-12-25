@@ -85,6 +85,37 @@ const stripTrailingWrappers = (value) => {
     return result;
 };
 const suffixOf = (value) => stripTrailingWrappers(value.slice(value.lastIndexOf("/") + 1));
+// https://docs.literouter.com/model-naming — only billing, routing and budget
+// variants. Never erase -code, -thinking, unknown tiers or dated releases.
+function routeIdentity(model) {
+    if (model.providerID !== "literouter")
+        return model.id;
+    return model.id.replace(/(?::(?:payg|metered|free|(?:full|32k|64k|128k|256k)-context))+$/i, "")
+        .replace(/-(?:cheap|flatcost|official)$/i, "");
+}
+export function indexBenchmarkRows(rows) {
+    const full = new Map();
+    const short = new Map();
+    for (const row of rows) {
+        const id = row.id.toLowerCase();
+        const tail = id.slice(id.lastIndexOf("/") + 1);
+        full.set(id, full.has(id) ? null : row);
+        short.set(tail, short.has(tail) ? null : row);
+    }
+    return (model) => {
+        const raw = model.id.toLowerCase();
+        const base = stripTrailingWrappers(routeIdentity(model)).toLowerCase();
+        for (const id of [raw, base]) {
+            if (full.has(id))
+                return full.get(id) ?? undefined;
+            const tail = id.slice(id.lastIndexOf("/") + 1);
+            const row = short.get(tail);
+            if (row && (!id.includes("/") || !row.id.includes("/")))
+                return row;
+        }
+        return undefined;
+    };
+}
 // Verified provider spellings whose date-like segment is not a version
 // (public source metadata); stored in aa-aliases.json for data-driven auditing.
 export const verifiedIdentityAliases = new Map(Object.entries(aliasTable));
@@ -303,6 +334,13 @@ export function matchAnalysis(model, records, precomputed) {
     const strippedHit = resolveExact(exactLookup(stripTrailingWrappers));
     if (strippedHit !== undefined)
         return strippedHit;
+    const base = routeIdentity(model);
+    if (base && base !== model.id) {
+        const match = matchAnalysis({ id: base, metadata: model.metadata }, records, index);
+        if (match && identityTokens(base).dates.size && !compactReleaseDate(match.record.releaseDate) && !identityTokens(match.record.slug).dates.size)
+            return null;
+        return match && { ...match, method: `LiteRouter route · ${match.method}` };
+    }
     const modelProfiles = identitiesForModel(model).map(identityTokens);
     const modelDates = new Set();
     for (const profile of modelProfiles)
@@ -356,10 +394,13 @@ export function matchAnalysis(model, records, precomputed) {
         ? { record: resolved.record, method: "Registry-linked -fast tier (canonical_model_id); inspect AA configuration", confidence: 1 }
         : null;
 }
+function scoreFor(model, benchmark) {
+    return benchmark.startsWith("external:") ? model.externalBenchmark?.scores[benchmark] : model.analysis?.evaluations?.[benchmark];
+}
 export function metrics(model, workload = {}, benchmark = DEFAULT_BENCHMARK) {
     const { input = 1000, output = 500, tasks = 1, currency = "USD" } = workload;
-    const score = model.analysis?.evaluations?.[benchmark];
-    const intelligence = model.analysis?.evaluations?.[DEFAULT_BENCHMARK];
+    const score = scoreFor(model, benchmark);
+    const intelligence = benchmark.startsWith("external:") ? score : model.analysis?.evaluations?.[DEFAULT_BENCHMARK];
     let taskCost = null;
     if (nonnegative(input) &&
         nonnegative(output) &&
@@ -398,6 +439,8 @@ const PRIORITY_BENCHMARKS = [
     "artificial_analysis_math_index",
 ];
 export function formatBenchmarkLabel(key) {
+    if (key.startsWith("external:"))
+        return key.slice("external:".length);
     return key
         .replace(/^artificial_analysis_|^aa_/, "")
         .replaceAll("_", " ")
@@ -425,19 +468,23 @@ export function benchmarkRatings(model) {
 export function rankModels(models, benchmark = DEFAULT_BENCHMARK, scoreOrder = "high") {
     // Group by (version, trustedAccess) without JSON keys; sort each group once and binary-search the rank.
     const groups = new Map();
+    const external = benchmark.startsWith("external:");
+    const cohort = (model) => external ? benchmark : model.analysis?.version;
+    const restricted = (model) => !external && model.analysis?.trustedAccess === true;
     for (const model of models) {
-        const aa = model.analysis;
-        const score = aa?.evaluations?.[benchmark];
-        if (!aa?.version || !finite(score))
+        const id = external ? model.externalBenchmark?.id : model.analysis?.id;
+        const version = cohort(model);
+        const score = scoreFor(model, benchmark);
+        if (!version || !id || !finite(score))
             continue;
-        let byTrusted = groups.get(aa.version);
+        let byTrusted = groups.get(version);
         if (!byTrusted)
-            groups.set(aa.version, (byTrusted = new Map()));
-        const trustedKey = aa.trustedAccess === true;
+            groups.set(version, (byTrusted = new Map()));
+        const trustedKey = restricted(model);
         let group = byTrusted.get(trustedKey);
         if (!group)
             byTrusted.set(trustedKey, (group = new Map()));
-        group.set(aa.id, score);
+        group.set(id, score);
     }
     const sortedGroups = new Map();
     for (const [version, byTrusted] of groups) {
@@ -447,11 +494,9 @@ export function rankModels(models, benchmark = DEFAULT_BENCHMARK, scoreOrder = "
         }
         sortedGroups.set(version, sortedByTrusted);
     }
-    const groupFor = (aa) => sortedGroups.get(aa?.version)?.get(aa?.trustedAccess === true);
     return models.map((model) => {
-        const aa = model.analysis;
-        const sorted = groupFor(aa);
-        const score = aa?.evaluations?.[benchmark];
+        const sorted = sortedGroups.get(cohort(model))?.get(restricted(model));
+        const score = scoreFor(model, benchmark);
         let rank = null;
         if (sorted && finite(score)) {
             // Prefix length of strictly-better scores: rank with ties (competition ranking, as before).
@@ -466,7 +511,7 @@ export function rankModels(models, benchmark = DEFAULT_BENCHMARK, scoreOrder = "
             }
             rank = 1 + lo;
         }
-        const rankTotal = groups.get(aa?.version)?.get(aa?.trustedAccess === true)?.size ?? 0;
+        const rankTotal = sorted?.length ?? 0;
         const percentile = rank != null && rankTotal > 0
             ? rankTotal <= 1
                 ? 100
@@ -495,6 +540,7 @@ export function capabilities(model) {
 }
 export function filterModels(models, filters = {}, favorites = [], workload = {}, verifications) {
     const benchmark = filters.benchmark || DEFAULT_BENCHMARK;
+    const external = benchmark.startsWith("external:");
     const currency = filters.currency || "USD";
     const terms = String(filters.query ?? "")
         .toLowerCase()
@@ -569,19 +615,20 @@ export function filterModels(models, filters = {}, favorites = [], workload = {}
         }
         if (filters.provider && model.providerID !== filters.provider)
             return false;
-        if (filters.version && aa?.version !== filters.version)
+        if (!external && filters.version && aa?.version !== filters.version)
             return false;
         if (filters.favorites && !favSet?.has(ref))
             return false;
         if (filters.compareOnly && !compareSet?.has(ref))
             return false;
-        if (filters.matched === "yes" && !aa)
+        const matched = external ? model.externalBenchmark : aa;
+        if (filters.matched === "yes" && !matched)
             return false;
-        if (filters.matched === "no" && Boolean(aa))
+        if (filters.matched === "no" && matched)
             return false;
-        if (filters.matched === "scored" && (!aa || !finite(value.score)))
+        if (filters.matched === "scored" && !finite(value.score))
             return false;
-        if (filters.matched === "unscored" && (!aa || finite(value.score)))
+        if (filters.matched === "unscored" && ((!external && !aa) || finite(value.score)))
             return false;
         if (filters.freeOnly && !isConfirmedFreeModel(model))
             return false;
@@ -633,7 +680,7 @@ export function filterModels(models, filters = {}, favorites = [], workload = {}
     const sort = filters.sort || "name";
     const defaultDesc = ["speed", "context", "release", "smartScore"].includes(sort) || (sort === "score" && filters.scoreOrder !== "low");
     const descending = filters.sortDirection ? filters.sortDirection === "desc" : defaultDesc;
-    const isScoreGroupSort = sort === "score" || sort === "costPerPoint";
+    const isScoreGroupSort = !external && (sort === "score" || sort === "costPerPoint");
     rows.sort((a, b) => {
         if (a.missing !== b.missing)
             return a.missing ? 1 : -1;
@@ -678,7 +725,7 @@ export function toCSV(models, workload = {}, benchmark = DEFAULT_BENCHMARK) {
         "AA benchmark cost/task USD",
         "Estimated task cost",
         "Estimated total cost",
-        "Estimated cost per intelligence point",
+        benchmark.startsWith("external:") ? "Estimated cost per benchmark point" : "Estimated cost per intelligence point",
         "Input tokens/task",
         "Output including reasoning tokens/task",
         "Task count",

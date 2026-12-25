@@ -366,6 +366,28 @@ export const StudioRpc = Rpc.define({
       },
       output: { type: "object" },
     },
+    quickTestList: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: { type: "object" },
+    },
+    quickTestSave: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          modelID: { type: "string", minLength: 1, maxLength: 1024 },
+          status: { type: "string", enum: ["success", "error"] },
+          completionTokens: { type: "number" },
+          tokensPerSecond: { type: "number" },
+          estimated: { type: "boolean" },
+          httpStatus: { type: "number" },
+          timeout: { type: "boolean" },
+        },
+        required: ["providerID", "modelID", "status"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
     settingsGet: {
       input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" },
@@ -379,6 +401,25 @@ export const StudioRpc = Rpc.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          providerVisibility: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              hidden: { type: "boolean" },
+            },
+            required: ["providerID", "hidden"],
+            additionalProperties: false,
+          },
+          modelVisibility: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              hidden: { type: "boolean" },
+            },
+            required: ["providerID", "modelID", "hidden"],
+            additionalProperties: false,
+          },
           aaMatch: {
             type: "object",
             properties: {

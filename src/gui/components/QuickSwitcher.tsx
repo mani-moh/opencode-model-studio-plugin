@@ -35,7 +35,7 @@ export function QuickSwitcher(props: {
   });
 
   const items = createMemo<QuickItem[]>(() => {
-    const all = props.store.rankedModels();
+    const all = props.store.selectableModels();
     const byRef = new Map(all.map((m) => [modelRef(m), m]));
     const q = query().trim().toLowerCase();
     if (q) {

@@ -1,4 +1,4 @@
-import type { ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, SettingsUpdatePatch, StudioSettings, StyleTemplate, VerificationRecord } from "../shared/types.js";
+import type { ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, QuickTestRecord, SettingsUpdatePatch, StudioSettings, StyleTemplate, VerificationRecord } from "../shared/types.js";
 import { type ModelEndpointMode } from "../shared/endpoints.js";
 export interface StorageBackendLike {
     get(key: string): Promise<unknown>;
@@ -32,6 +32,8 @@ export declare class StudioStore {
     setProviderDiscoverOverride(providerID: string, discover: boolean | undefined): Promise<StudioSettings>;
     getModelEndpoints(): Promise<Record<string, ModelEndpointMode>>;
     setModelEndpoint(ref: string, mode: ModelEndpointMode): Promise<Record<string, ModelEndpointMode>>;
+    listQuickTests(): Promise<Record<string, QuickTestRecord>>;
+    saveQuickTest(input: unknown): Promise<QuickTestRecord>;
     listVerifications(): Promise<Record<string, VerificationRecord>>;
     private pruneAndPersist;
     saveVerification(ref: string, entry: Partial<VerificationRecord>): Promise<VerificationRecord>;

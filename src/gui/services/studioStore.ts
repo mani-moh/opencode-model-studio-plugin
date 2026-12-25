@@ -7,6 +7,7 @@ import {
   buildAAIndex,
   computeParetoFrontier,
   filterModels,
+  indexBenchmarkRows,
   matchAnalysis,
   modelRef,
   rankModels,
@@ -48,6 +49,8 @@ import { runCcfpCheck } from "./ccfpDetector.js";
 import { isConfirmedFreeModel } from "../../shared/verification.js";
 import { checkFailureMessage, extractFailureReason, runVerificationCheck } from "./detector.js";
 import { runStyleCheck } from "./styleDetector.js";
+import { createQuickTests } from "./quickTests.js";
+import { parseLeaderboard, validateLeaderboard, type Leaderboard } from "./leaderboards.js";
 
 const LEGACY_VERIFY_DB_KEY = "local-model-info:verification-db:v1";
 // Passive reopening reuses the last successful catalog/analysis for this long;
@@ -97,7 +100,16 @@ export function formatRelativeTime(ts: number | undefined | null): string {
   return `${Math.floor(diff / 86_400_000)}d ago`;
 }
 
-export interface StudioClientState {
+export interface StudioClientState extends ReturnType<typeof createQuickTests> {
+  readonly visibleModels: () => CatalogModel[];
+  readonly selectableModels: () => EnrichedModel[];
+  readonly showHiddenModels: () => boolean;
+  readonly setShowHiddenModels: (value: boolean) => void;
+  readonly hiddenModelCount: () => number;
+  readonly externalIndexes: () => Leaderboard["indexes"];
+  readonly benchmarkStatus: () => string;
+  readonly importBenchmarks: (file: File) => Promise<void>;
+  readonly clearBenchmarks: () => Promise<void>;
   readonly catalog: () => CatalogResponse | null;
   readonly endpointRevision: () => number;
   readonly catalogLoading: () => boolean;
@@ -286,6 +298,45 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   let settingsMutationSeq = 0;
   let migratedLegacyDb = false;
   const verificationLifetime = new AbortController();
+  const quickTests = createQuickTests(client, sessionLike.directory, verificationLifetime.signal);
+  const [showHiddenModels, setShowHiddenModels] = createSignal(false);
+  const hiddenRefs = createMemo(() => new Set(settings().hiddenModelRefs ?? []));
+  const hiddenProviders = createMemo(() => new Set(settings().hiddenProviderIDs ?? []));
+  const hidden = (model: CatalogModel) => model.missingFromProvider || hiddenRefs().has(modelRef(model));
+  const providerModels = createMemo(() => (catalog()?.models ?? []).filter(m => !hiddenProviders().has(m.providerID)));
+  const activeModels = createMemo(() => providerModels().filter(m => !hidden(m)));
+  const hiddenModelCount = () => providerModels().length - activeModels().length;
+  const visibleModels = createMemo(() => showHiddenModels() ? providerModels() : activeModels());
+
+  const benchmarkKey = `local-model-info:benchmark:v1:${scopeKey}`;
+  const [leaderboard, setLeaderboard] = createSignal<Leaderboard | null>(null);
+  const [benchmarkNote, setBenchmarkNote] = createSignal("");
+  try {
+    const raw = localStorage.getItem(benchmarkKey);
+    if (raw && raw.length <= 4_000_000) setLeaderboard(validateLeaderboard(JSON.parse(raw)));
+  } catch { /* A missing or damaged local cache must not block the catalog. */ }
+  const externalIndexes = () => leaderboard()?.indexes ?? [];
+  const externalMatch = createMemo(() => leaderboard() ? indexBenchmarkRows(leaderboard()!.rows) : null);
+  async function importBenchmarks(file: File) {
+    const board = await parseLeaderboard(file);
+    try {
+      localStorage.setItem(benchmarkKey, JSON.stringify(board));
+      setBenchmarkNote("");
+    } catch { setBenchmarkNote("Not saved on this device."); }
+    setLeaderboard(board);
+    setFilters(prev => ({ ...prev, benchmark: board.indexes[0].key, version: undefined, matched: undefined,
+      taskPreset: undefined, sort: "score", sortDirection: "desc", scoreOrder: "high" }));
+  }
+  async function clearBenchmarks() {
+    try { localStorage.removeItem(benchmarkKey); } catch {
+      if (!benchmarkNote()) throw new Error("Could not remove stored scores");
+    }
+    setLeaderboard(null);
+    setBenchmarkNote("");
+    if (filters().benchmark?.startsWith("external:")) {
+      setFilters(prev => ({ ...prev, benchmark: DEFAULT_BENCHMARK, matched: undefined, sort: "name", sortDirection: "asc" }));
+    }
+  }
 
   function verificationSignal(): AbortSignal {
     const signal = (sessionLike.server.client as unknown as { readonly studioSignal?: AbortSignal }).studioSignal;
@@ -298,13 +349,17 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   });
 
   const enrichedModels = createMemo<EnrichedModel[]>(() => {
-    const models = catalog()?.models ?? [];
+    const models = visibleModels();
     const records = analysis()?.models ?? [];
     const idx = aaIndex();
     const manual = settings().aaMatches ?? {};
     if (!models.length) return [];
-    if (!records.length || !idx) return models;
-    return models.map((model) => {
+    const lookup = externalMatch();
+    if (!idx && !lookup) return models;
+    return models.map((row) => {
+      const externalBenchmark = lookup?.(row);
+      const model = externalBenchmark ? { ...row, externalBenchmark } : row;
+      if (!idx) return model;
       const savedId = manual[modelRef(model)];
       if (savedId) {
         // Manual corrections resolve only a unique current AA record; stale/ambiguous IDs stay unmatched.
@@ -318,6 +373,13 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         ? { ...model, analysis: match.record, matchMethod: match.method, matchConfidence: match.confidence }
         : model;
     });
+  });
+
+  const benchmarkStatus = createMemo(() => {
+    const board = leaderboard();
+    if (!board) return "";
+    const matched = enrichedModels().filter(m => m.externalBenchmark).length;
+    return `${board.label}: ${board.rows.length.toLocaleString()} models · ${matched.toLocaleString()} matching routes. ${benchmarkNote()}`.trim();
   });
 
   // Only these filter fields affect ranking/scoring. Reading filters()
@@ -364,6 +426,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       verifications,
     );
   });
+  const selectableModels = createMemo(() => showHiddenModels() ? rankedModels().filter(m => !hidden(m)) : rankedModels());
 
   async function migrateLegacyVerificationsIfNeeded() {
     if (migratedLegacyDb) return;
@@ -656,6 +719,7 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     signal = verificationSignal(),
   ): Promise<VerificationRecord | null> {
     const ref = modelRef(model);
+    if (catalog()?.models.some(m => m.missingFromProvider && modelRef(m) === ref)) return null;
     const cancelled = () => {
       if (!signal.aborted) return false;
       setActiveChecks(ref, undefined!);
@@ -1093,6 +1157,9 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
   void loadSettings();
 
   const state: StudioClientState = {
+    ...quickTests,
+    visibleModels, selectableModels, showHiddenModels, setShowHiddenModels, hiddenModelCount,
+    externalIndexes, benchmarkStatus, importBenchmarks, clearBenchmarks,
     catalog,
     endpointRevision,
     catalogLoading,

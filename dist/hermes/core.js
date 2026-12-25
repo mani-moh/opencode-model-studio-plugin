@@ -4,6 +4,7 @@ import { discoverAndEnrich, fetchEndpointModelsAndMeta, applyUniversalVariants }
 import { normalizeModel, sanitize } from "../server/metadata.js";
 import { checkBaseURL, safeMessage, validateProviderId } from "../server/secure.js";
 import { StudioStore, parseOptions } from "../server/storage.js";
+import { readLimits } from "../server/model-limits.js";
 import { detectEndpoint, packageProtocol } from "../shared/endpoints.js";
 import { StudioRpc } from "../shared/rpc.js";
 const record = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -97,6 +98,12 @@ export async function runStudioCore(job) {
         .filter((value) => typeof value === "string" && value.length > 0);
     let result;
     switch (job.method) {
+        case "quickTestList":
+            result = { records: await store.listQuickTests() };
+            break;
+        case "quickTestSave":
+            result = { record: await store.saveQuickTest(input) };
+            break;
         case "settingsGet":
             result = await store.getSettings();
             break;
@@ -163,12 +170,13 @@ export async function runStudioCore(job) {
                 // Per-row endpoint resolved lazily via endpointResolve (inspector only).
                 models: (job.models ?? []).filter(model => model.enabled !== false).map(model => {
                     const provider = providers.get(model.providerID) ?? {};
-                    const draft = { ...model, variants: (model.variants ?? []).map((variant) => typeof variant === "string" ? { id: variant } : variant) };
+                    const draft = { ...model, limit: readLimits(model.limit), variants: (model.variants ?? []).map((variant) => typeof variant === "string" ? { id: variant } : variant) };
                     if (settings.universalReasoningEfforts)
                         applyUniversalVariants(draft, provider.package);
                     const metadata = model.metadata ?? model.remote;
-                    const row = normalizeModel(draft, provider, metadata, secrets);
+                    const row = normalizeModel(draft, provider, metadata, secrets, { configured: model.configuredLimits ? readLimits(model.configuredLimits) : undefined });
                     return { ...row,
+                        ...(model.missingFromProvider === true ? { missingFromProvider: true } : {}),
                         price: { ...row.price, source: row.price.source.replace("OpenCode", "Hermes") },
                         limit: { ...row.limit, contextSource: row.limit.contextSource.replace("OpenCode", "Hermes"), outputSource: row.limit.outputSource.replace("OpenCode", "Hermes") },
                     };

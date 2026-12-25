@@ -12,6 +12,8 @@ interface IdentityProfile {
     readonly variants: Set<string>;
     readonly family: string | null;
 }
+type BenchmarkRow = NonNullable<EnrichedModel["externalBenchmark"]>;
+export declare function indexBenchmarkRows(rows: readonly BenchmarkRow[]): (model: Pick<CatalogModel, "id" | "providerID">) => BenchmarkRow | undefined;
 export declare const verifiedIdentityAliases: ReadonlyMap<string, string>;
 interface CandidateEntry {
     readonly record: AAModelRecord;
@@ -27,7 +29,9 @@ export interface AAIndex {
     readonly entries: Map<AAModelRecord, CandidateEntry>;
 }
 export declare function buildAAIndex(records: readonly AAModelRecord[]): AAIndex;
-export declare function matchAnalysis(model: Pick<CatalogModel, "id" | "metadata">, records: readonly AAModelRecord[], precomputed?: AAIndex): AAMatchResult | null;
+export declare function matchAnalysis(model: Pick<CatalogModel, "id" | "metadata"> & {
+    providerID?: string;
+}, records: readonly AAModelRecord[], precomputed?: AAIndex): AAMatchResult | null;
 export declare function metrics(model: {
     readonly price?: {
         readonly input?: number | null;
@@ -35,6 +39,7 @@ export declare function metrics(model: {
         readonly currency?: string | null;
     };
     readonly analysis?: AAModelRecord;
+    readonly externalBenchmark?: BenchmarkRow;
 }, workload?: WorkloadConfig, benchmark?: string): ModelMetrics;
 export type RatingTier = "S" | "A" | "B" | "C" | "D";
 export declare function ratingTierFromPercentile(percentile: number): RatingTier;

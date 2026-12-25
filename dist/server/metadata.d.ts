@@ -1,3 +1,4 @@
+import { type ModelLimits } from "./model-limits.js";
 import type { CatalogModel, CompactCatalogResponse } from "../shared/types.js";
 export declare function redactModelRecord<T>(value: T, secrets?: readonly string[]): T;
 export declare function sanitize<T>(value: T, secrets?: readonly string[], depth?: number, budget?: {
@@ -5,6 +6,7 @@ export declare function sanitize<T>(value: T, secrets?: readonly string[], depth
     nodes: number;
 }): T;
 export interface RawModelLike {
+    readonly modelID?: string;
     readonly id: string;
     readonly providerID: string;
     readonly name?: string;
@@ -41,8 +43,12 @@ export interface RawRemoteModel {
 }
 export declare function normalizeModel(model: RawModelLike, provider: {
     readonly name?: string;
+    readonly settings?: {
+        baseURL?: string;
+    };
 }, remote: RawRemoteModel | undefined, secrets?: readonly string[], options?: {
     readonly skipSelectionKey?: boolean;
+    readonly configured?: ModelLimits;
 }): CatalogModel;
 /**
  * Compact normalized rows into a dictionary/column payload. Used by the native
@@ -50,12 +56,14 @@ export declare function normalizeModel(model: RawModelLike, provider: {
  * Rows are already sanitized by normalizeModel; this only re-encodes them.
  */
 export declare function compactCatalogModels(rows: readonly CatalogModel[]): Pick<CompactCatalogResponse, "dictionaries" | "columns" | "metadata">;
+export declare function completeModelList(raw: unknown, rows: unknown[], response: Response, url: URL): boolean;
 export declare function fetchMetadata(target: {
     readonly baseURL: string;
     readonly headers?: Record<string, string>;
     readonly apiKey?: string;
 }, signal?: AbortSignal): Promise<{
     readonly models: RawRemoteModel[];
+    readonly complete: boolean;
     readonly headers: Record<string, string>;
     readonly extra: Record<string, unknown>;
 }>;

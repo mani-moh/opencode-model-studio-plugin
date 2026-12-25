@@ -6,6 +6,10 @@ import { stringArray } from "../shared/verification-arrays.js";
 import { isEndpointMode } from "../shared/endpoints.js";
 import { modelRef } from "../shared/explorer.js";
 const SETTINGS_KEY = "studio:settings:v1";
+const QUICK_TESTS_KEY = "studio:quick-tests:v1";
+const QUICK_TEST_LIMIT = 500;
+const HIDDEN_PROVIDER_LIMIT = 2000;
+const HIDDEN_MODEL_LIMIT = 5000;
 const MODEL_ENDPOINTS_KEY = "studio:model-endpoints:v1";
 const VERIFICATION_KEY = "studio:verification:v1";
 const STYLE_BANK_KEY = "studio:style-bank:v1";
@@ -23,6 +27,83 @@ function boundedId(value, max, allowEmpty = false) {
         return null;
     return value;
 }
+function normalizeQuickTest(raw, checkedAt) {
+    if (!isRecord(raw) || typeof checkedAt !== "number" || !Number.isSafeInteger(checkedAt) || checkedAt <= 0)
+        return null;
+    const providerID = boundedId(raw.providerID, 128);
+    const modelID = boundedId(raw.modelID, 1024);
+    if (!providerID || !modelID || modelRef({ providerID, id: modelID }).length > 2048)
+        return null;
+    const { status, completionTokens, tokensPerSecond, estimated, httpStatus, timeout } = raw;
+    if (status !== "success" && status !== "error")
+        return null;
+    if (completionTokens !== undefined && (typeof completionTokens !== "number" || !Number.isSafeInteger(completionTokens) || completionTokens < 0))
+        return null;
+    if (tokensPerSecond !== undefined && (typeof tokensPerSecond !== "number" || !Number.isFinite(tokensPerSecond) || tokensPerSecond < 0))
+        return null;
+    if (estimated !== undefined && typeof estimated !== "boolean")
+        return null;
+    if (httpStatus !== undefined && (typeof httpStatus !== "number" || !Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 599))
+        return null;
+    if (timeout !== undefined && typeof timeout !== "boolean")
+        return null;
+    // Never persist arbitrary generation payloads, responses or error details.
+    return {
+        providerID, modelID, status, checkedAt,
+        ...(completionTokens !== undefined && { completionTokens }),
+        ...(tokensPerSecond !== undefined && { tokensPerSecond }),
+        ...(estimated !== undefined && { estimated }),
+        ...(httpStatus !== undefined && { httpStatus }),
+        ...(timeout !== undefined && { timeout }),
+    };
+}
+function canonicalModelRef(ref) {
+    if (typeof ref !== "string" || ref.length > 2048 || CONTROL_CHARS.test(ref))
+        return null;
+    try {
+        const parsed = JSON.parse(ref);
+        if (!Array.isArray(parsed) || parsed.length !== 2)
+            return null;
+        const providerID = boundedId(parsed[0], 128);
+        const id = boundedId(parsed[1], 1024);
+        if (!providerID || !id)
+            return null;
+        const canonical = modelRef({ providerID, id });
+        return canonical.length <= 2048 ? canonical : null;
+    }
+    catch {
+        return null;
+    }
+}
+function updateVisibility(current, patch, kind) {
+    if (patch === undefined)
+        return current ?? [];
+    const invalid = () => Object.assign(new Error(`Invalid ${kind} visibility update.`), { code: "invalid_input" });
+    if (!isRecord(patch) || typeof patch.hidden !== "boolean" ||
+        Object.keys(patch).some(k => k !== "providerID" && k !== "hidden" && !(kind === "model" && k === "modelID")))
+        throw invalid();
+    const providerID = boundedId(patch.providerID, 128);
+    if (!providerID)
+        throw invalid();
+    let key = providerID;
+    if (kind === "model") {
+        const id = boundedId(patch.modelID, 1024);
+        if (!id)
+            throw invalid();
+        key = modelRef({ providerID, id });
+        if (key.length > 2048)
+            throw invalid();
+    }
+    const hidden = new Set(current);
+    if (patch.hidden)
+        hidden.add(key);
+    else
+        hidden.delete(key);
+    if (hidden.size > (kind === "model" ? HIDDEN_MODEL_LIMIT : HIDDEN_PROVIDER_LIMIT)) {
+        throw Object.assign(new Error(`Hidden ${kind} limit reached.`), { code: "invalid_input" });
+    }
+    return [...hidden];
+}
 function sanitizeAaMatches(raw) {
     if (!isRecord(raw))
         return {};
@@ -32,26 +113,8 @@ function sanitizeAaMatches(raw) {
         if (accepted >= AA_MATCHES_LIMIT)
             break;
         const aaId = boundedId(value, 512);
-        if (!aaId || ref.length > 2048 || CONTROL_CHARS.test(ref))
-            continue;
-        let providerID;
-        let modelID;
-        try {
-            const parsed = JSON.parse(ref);
-            if (!Array.isArray(parsed) || parsed.length !== 2)
-                continue;
-            const provider = boundedId(parsed[0], 128);
-            const model = boundedId(parsed[1], 1024);
-            if (!provider || !model)
-                continue;
-            providerID = provider;
-            modelID = model;
-        }
-        catch {
-            continue;
-        }
-        const canonical = modelRef({ providerID, id: modelID });
-        if (canonical.length > 2048)
+        const canonical = canonicalModelRef(ref);
+        if (!aaId || !canonical)
             continue;
         if (!(canonical in matches))
             accepted++;
@@ -129,6 +192,8 @@ export function defaultSettings(options) {
         defaultProviderScope: "global",
         displayStyle: options.displayStyle,
         providerDiscoverOverrides: {},
+        hiddenProviderIDs: [],
+        hiddenModelRefs: [],
         aaMatches: {},
     };
 }
@@ -150,6 +215,12 @@ function sanitizeSettings(raw, fallback) {
         defaultProviderScope: scope(raw.defaultProviderScope) ?? fallback.defaultProviderScope,
         displayStyle: style(raw.displayStyle) ?? fallback.displayStyle,
         providerDiscoverOverrides: overrides,
+        hiddenProviderIDs: Array.isArray(raw.hiddenProviderIDs)
+            ? [...new Set(raw.hiddenProviderIDs.filter(id => boundedId(id, 128) !== null))].slice(0, HIDDEN_PROVIDER_LIMIT)
+            : [],
+        hiddenModelRefs: Array.isArray(raw.hiddenModelRefs)
+            ? [...new Set(raw.hiddenModelRefs.map(canonicalModelRef).filter((ref) => ref !== null))].slice(0, HIDDEN_MODEL_LIMIT)
+            : [],
         aaMatches: sanitizeAaMatches(raw.aaMatches),
     };
 }
@@ -359,9 +430,13 @@ export class StudioStore {
     }
     async updateSettings(patch) {
         return this.serialize(async () => {
-            const current = await this.getSettings();
+            // Do not overwrite persisted settings with the read-only fallback on a failed read.
+            const current = this.backend ? sanitizeSettings(await this.backend.get(SETTINGS_KEY), this.defaults) : await this.getSettings();
             // aaMatches maps are never accepted from callers; only validated aaMatch / aaMatchBatch entries merge.
-            const { aaMatch, aaMatchBatch, ...rest } = patch ?? {};
+            const { aaMatch, aaMatchBatch, providerVisibility, modelVisibility, ...rest } = patch ?? {};
+            if (Object.hasOwn(rest, "hiddenProviderIDs") || Object.hasOwn(rest, "hiddenModelRefs")) {
+                throw Object.assign(new Error("Update one provider or model at a time."), { code: "invalid_input" });
+            }
             const aaMatches = { ...(current.aaMatches ?? {}) };
             const pendingPatches = [];
             if (aaMatch !== undefined)
@@ -389,6 +464,8 @@ export class StudioStore {
                 ...current,
                 ...rest,
                 providerDiscoverOverrides: rest.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
+                hiddenProviderIDs: updateVisibility(current.hiddenProviderIDs, providerVisibility, "provider"),
+                hiddenModelRefs: updateVisibility(current.hiddenModelRefs, modelVisibility, "model"),
                 aaMatches,
             }, this.defaults);
             // Persist before caching: a failed write must surface and leave current settings intact.
@@ -436,6 +513,37 @@ export class StudioStore {
                 next[ref] = mode;
             await this.backend.set(MODEL_ENDPOINTS_KEY, next);
             return next;
+        });
+    }
+    async listQuickTests() {
+        const raw = await this.backend?.get(QUICK_TESTS_KEY);
+        if (!isRecord(raw))
+            return {};
+        const entries = [];
+        for (const [ref, value] of Object.entries(raw)) {
+            if (!isRecord(value))
+                continue;
+            const record = normalizeQuickTest(value, value.checkedAt);
+            if (record && ref === modelRef({ providerID: record.providerID, id: record.modelID }))
+                entries.push([ref, record]);
+        }
+        entries.sort((a, b) => b[1].checkedAt - a[1].checkedAt);
+        return Object.fromEntries(entries.slice(0, QUICK_TEST_LIMIT));
+    }
+    async saveQuickTest(input) {
+        return this.serialize(async () => {
+            const record = normalizeQuickTest(input, Date.now());
+            if (!record)
+                throw Object.assign(new Error("Invalid quick test result."), { code: "invalid_input" });
+            if (!this.backend)
+                throw new Error("Persistent quick test storage unavailable");
+            const records = await this.listQuickTests();
+            const ref = modelRef({ providerID: record.providerID, id: record.modelID });
+            delete records[ref];
+            // Insert first so an update wins even when timestamps tie.
+            const retained = Object.fromEntries(Object.entries(records).slice(0, QUICK_TEST_LIMIT - 1));
+            await this.backend.set(QUICK_TESTS_KEY, { [ref]: record, ...retained });
+            return record;
         });
     }
     async listVerifications() {

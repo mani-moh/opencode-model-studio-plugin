@@ -621,7 +621,16 @@ dialog.ms-studio-dialog::backdrop {
 .ms-price-col { width: 72px; }
 .ms-context-col { width: 76px; }
 .ms-intelligence-col { width: 112px; }
-.ms-actions-col { width: 180px; }
+.ms-actions-col { width: 218px; }
+
+.ms-score-heading {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ms-results-col > .ms-toolbar > .ms-select {
+  max-width: min(200px, 100%);
+}
 
 .ms-model-table .ms-sort-btn {
   padding-inline: 6px;
@@ -650,7 +659,7 @@ dialog.ms-studio-dialog::backdrop {
 
 .ms-model-table .ms-row-actions .ms-btn {
   min-inline-size: 30px;
-  padding-inline: 6px;
+  padding-inline: 4px;
 }
 
 .ms-model-table .ms-row-actions .ms-btn-primary {
@@ -847,6 +856,17 @@ th[aria-sort="descending"] .ms-sort-icon {
   white-space: nowrap;
 }
 
+.ms-hidden-model {
+  flex: none;
+  font-family: var(--ms-font-sans);
+  font-weight: 600;
+  color: var(--ms-warn-fg);
+}
+
+.ms-hidden-model ~ .ms-cap-dots {
+  display: none;
+}
+
 .ms-cap-dots {
   display: inline-flex;
   align-items: center;
@@ -871,19 +891,77 @@ th[aria-sort="descending"] .ms-sort-icon {
   gap: 4px;
 }
 
+.ms-test-status {
+  flex: 0 0 60px;
+  min-width: 0;
+  text-align: center;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
 .ms-quick-test-result {
-  color: var(--ms-muted);
-  font-size: 11px;
+  display: block;
+  cursor: help;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.ms-quick-test-result + .ms-model-line2 {
-  display: none;
+.ms-quick-test-result[data-status="success"] {
+  color: var(--ms-success-fg);
 }
 
-.ms-quick-test-result.is-error {
+.ms-quick-test-result[data-status="error"] {
   color: var(--ms-danger-fg);
+}
+
+.ms-table-providers .ms-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.ms-visibility-toggle,
+.ms-provider-visibility {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ms-provider-visibility {
+  flex-wrap: wrap;
+  padding: 6px 14px;
+  gap: 4px 16px;
+  color: var(--ms-muted);
+}
+
+.ms-visibility-toggle {
+  min-block-size: 30px;
+  color: var(--ms-text);
+  cursor: pointer;
+}
+
+.ms-visibility-toggle input {
+  accent-color: var(--ms-accent);
+}
+
+.ms-import-benchmarks,
+.ms-benchmark-status {
+  font-size: 11.5px;
+  color: var(--ms-muted);
+  overflow-wrap: anywhere;
+}
+
+.ms-import-benchmarks summary {
+  color: var(--ms-text);
+  cursor: pointer;
+}
+
+.ms-import-benchmarks .ms-btn,
+.ms-import-benchmarks input {
+  width: 100%;
+  margin-block: 4px;
+  white-space: normal;
+  line-height: 1.35;
 }
 
 /* Inspector Drawer */
@@ -1200,7 +1278,9 @@ dialog.ms-studio-dialog summary:hover {
   .ms-col-hide-sm {
     display: none;
   }
+}
 
+@container (width < 800px) {
   .ms-model-table .ms-avatar,
   .ms-model-table .ms-cap-dots {
     display: none;
@@ -1459,7 +1539,12 @@ dialog.ms-studio-dialog summary:hover {
     min-inline-size: 44px;
   }
 
-  .ms-actions-col { width: 196px; }
+  .ms-actions-col { width: 260px; }
+
+  .ms-visibility-toggle,
+  .ms-import-benchmarks summary {
+    min-block-size: 40px;
+  }
 
   .ms-model-table .ms-row-actions .ms-btn {
     min-inline-size: 44px;

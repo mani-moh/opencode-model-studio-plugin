@@ -49,6 +49,8 @@ function decodeCompactCatalog(payload: any): any {
     if (flags & 4) capabilities.image = true;
     models[index] = {
       providerID, id, name, provider, capabilities,
+      metadata: payload.metadata?.[index] ?? null,
+      ...(columns.missingFromProvider?.[index] === true ? { missingFromProvider: true } : {}),
       price: {
         input: columns.priceInput?.[index] ?? null,
         output: columns.priceOutput?.[index] ?? null,
@@ -102,7 +104,7 @@ function bridge() {
   function request(method: string, input: any = {}): Promise<any> {
     const id = `studio-${++next}`;
     return new Promise((resolve, reject) => {
-      const catalogChunks = method === "rpc" && input.method === "catalog";
+      const catalogChunks = method === "rpc" && ["catalog", "analysis", "quickTestList", "settingsGet", "settingsUpdate"].includes(input.method);
       pending.set(id, { resolve, reject, catalog: catalogChunks ? "" : undefined });
       post({ type: "studio-request", id, method, input, catalogChunks });
       // Catalog/provider RPC can take well over 15s on a cold server cache
@@ -112,7 +114,7 @@ function bridge() {
         if (!item) return;
         pending.delete(id);
         item.reject(new Error(`OpenCode request '${method}' timed out.`));
-      }, method === "rpc" ? 180_000 : 15_000);
+      }, method === "rpc" ? (input.method === "generateText" ? 270_000 : 180_000) : 15_000);
     });
   }
 

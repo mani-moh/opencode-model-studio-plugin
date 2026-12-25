@@ -380,6 +380,28 @@ var StudioRpc = rpc_exports.define({
       },
       output: { type: "object" }
     },
+    quickTestList: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: { type: "object" }
+    },
+    quickTestSave: {
+      input: {
+        type: "object",
+        properties: {
+          providerID: { type: "string", minLength: 1, maxLength: 128 },
+          modelID: { type: "string", minLength: 1, maxLength: 1024 },
+          status: { type: "string", enum: ["success", "error"] },
+          completionTokens: { type: "number" },
+          tokensPerSecond: { type: "number" },
+          estimated: { type: "boolean" },
+          httpStatus: { type: "number" },
+          timeout: { type: "boolean" }
+        },
+        required: ["providerID", "modelID", "status"],
+        additionalProperties: false
+      },
+      output: { type: "object" }
+    },
     settingsGet: {
       input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" }
@@ -393,6 +415,25 @@ var StudioRpc = rpc_exports.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          providerVisibility: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              hidden: { type: "boolean" }
+            },
+            required: ["providerID", "hidden"],
+            additionalProperties: false
+          },
+          modelVisibility: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              hidden: { type: "boolean" }
+            },
+            required: ["providerID", "modelID", "hidden"],
+            additionalProperties: false
+          },
           aaMatch: {
             type: "object",
             properties: {
@@ -567,6 +608,67 @@ function classifyVerificationMismatch(model, topMatch, decision) {
 // dist/server/artificial-analysis.js
 import { createHash as createHash2 } from "node:crypto";
 
+// dist/server/model-limits.js
+function positive(...values) {
+  for (const value of values) {
+    const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    if (typeof n === "number" && Number.isSafeInteger(n) && n > 0)
+      return n;
+  }
+}
+function record(raw) {
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+function readLimits(raw) {
+  const item = record(raw);
+  const limits = {};
+  const top = record(item.top_provider);
+  const capabilities = record(item.capabilities);
+  for (const source of [
+    top,
+    top.limit,
+    top.limits,
+    item,
+    item.limit,
+    item.limits,
+    item.model_info,
+    capabilities,
+    capabilities.limit,
+    capabilities.limits
+  ]) {
+    if (!source)
+      continue;
+    const s = record(source);
+    limits.context ??= positive(s.context_window, s.context_window_tokens, s.max_model_len, s.context_length, s.max_context_length, s.max_context_tokens, s.max_context_window, s.contextWindow, s.contextLength, s.maxContextLength, s.maxContextTokens, s.max_context_window_tokens, s.contextWindowTokens, s.maxModelLen, s.maxContextWindow, s.context_size, s.context, s.max_position_embeddings);
+    limits.input ??= positive(s.max_input_tokens, s.input_token_limit, s.inputTokenLimit, s.maxInputTokens, s.max_prompt_tokens, s.input);
+    limits.output ??= positive(s.max_completion_tokens, s.max_output_tokens, s.output_token_limit, s.outputTokenLimit, s.maxOutputTokens, s.maxCompletionTokens, s.output);
+  }
+  if (!limits.output) {
+    limits.output = positive(top.max_tokens, item.max_tokens, record(item.model_info).max_tokens);
+  }
+  return limits;
+}
+function resolveLimits(...sources) {
+  const context = positive(...sources.map((s) => s.context)) ?? 128e3;
+  const input = positive(...sources.map((s) => s.input));
+  const output = positive(...sources.map((s) => s.output)) ?? 4096;
+  return { context, ...input ? { input: Math.min(input, context) } : {}, output: Math.min(output, context) };
+}
+function tierBudget(id, providerID, baseURL) {
+  if (providerID !== "literouter" && !/^https:\/\/api\.literouter\.com(?:\/|$)/i.test(baseURL ?? ""))
+    return;
+  const tier = /^(?:[^:]+)(?::metered)?:(32|64|128|256)k-context$/.exec(id);
+  return tier ? Number(tier[1]) * 1e3 : void 0;
+}
+function cappedLimits(tier, ...sources) {
+  if (!tier)
+    return resolveLimits(...sources);
+  const native = positive(...sources.map((s) => s.context));
+  const context = Math.min(native ?? tier, tier);
+  const input = Math.min(positive(...sources.map((s) => s.input)) ?? tier, native && native > tier ? native - 8192 : tier);
+  return resolveLimits({ context, input }, ...sources);
+}
+
 // dist/server/metadata.js
 import { createHash } from "node:crypto";
 var sensitive = /api(?:key|token)|authorization|credential|secret|password|cookie|access(?:key|token)|refresh(?:key|token)|privatekey|headers|settings|^auth(?:entication|token|key)?$|^bearer$|^token$/i;
@@ -685,10 +787,15 @@ var metadataAllowlist = [
   "tool_call",
   "reasoning",
   "supported_parameters",
+  "recommended_api",
+  "recommendedApi",
   "api_type",
   "apiType",
   "endpoint",
   "endpoint_type",
+  "endpointType",
+  "supportedEndpoints",
+  "supportedEndpointTypes",
   "supported_endpoints",
   "supported_endpoint_types",
   "endpoints"
@@ -761,8 +868,13 @@ function normalizeModel(model, provider, remote, secrets = [], options = {}) {
     currency = "USD";
     source = "OpenCode catalog/config";
   }
-  const context = number(remote?.context_length ?? remote?.context_window ?? remote?.context_window_tokens);
-  const outputLimit = number(remote?.top_provider?.max_completion_tokens ?? remote?.max_completion_tokens ?? remote?.max_output_tokens);
+  const api = readLimits(remote);
+  const catalog = readLimits({ limit: model.limit });
+  const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);
+  const context = options.configured?.context ?? api.context ?? catalog.context;
+  const effectiveContext = tier ? Math.min(tier, context ?? tier, catalog.context ?? tier) : context;
+  const outputLimit = options.configured?.output ?? api.output ?? catalog.output;
+  const catalogSource = "OpenCode catalog/config (may include defaults)";
   const variantIds = (model.variants ?? []).map((variant) => variant.id);
   const redactor = redactorFor(secrets);
   const clean = (value) => redactText(value, redactor);
@@ -775,10 +887,10 @@ function normalizeModel(model, provider, remote, secrets = [], options = {}) {
     provider: clean(provider.name ?? model.providerID),
     price: { input, output, currency, source, unit: "per 1M tokens" },
     limit: {
-      context: context ?? number(model.limit?.context),
-      output: outputLimit ?? number(model.limit?.output),
-      contextSource: context === null ? "OpenCode catalog/config (may include defaults)" : "Provider API",
-      outputSource: outputLimit === null ? "OpenCode catalog/config (may include defaults)" : "Provider API"
+      context: effectiveContext ?? null,
+      output: outputLimit ? Math.min(outputLimit, effectiveContext ?? outputLimit) : null,
+      contextSource: tier && effectiveContext === tier ? "LiteRouter context tier" : options.configured?.context || !api.context ? catalogSource : "Provider API",
+      outputSource: options.configured?.output || !api.output ? catalogSource : "Provider API"
     },
     variants: variantIds.map(clean),
     // Only the signals explorer.capabilities() reads ship; raw caps stay server-side.
@@ -826,6 +938,8 @@ function compactCatalogModels(rows) {
     capabilities: [],
     variants: []
   };
+  if (rows.some((row) => row.missingFromProvider))
+    columns.missingFromProvider = rows.map((row) => !!row.missingFromProvider);
   let hasMetadata = false;
   const metadata = [];
   for (const row of rows) {
@@ -860,6 +974,47 @@ function compactCatalogModels(rows) {
     columns,
     metadata: hasMetadata ? metadata : null
   };
+}
+function completeModelList(raw, rows, response, url) {
+  if (response.status !== 200 || rows.length === 0 || rows.length > 15e3)
+    return false;
+  const ids = /* @__PURE__ */ new Set();
+  for (const row of rows) {
+    if (!isPlainRecord(row) || typeof row.id !== "string" || !row.id || /[\u0000-\u001f\u007f\ufffd]/.test(row.id) || row.id.trim() !== row.id || ids.has(row.id))
+      return false;
+    ids.add(row.id);
+  }
+  const pageKey = /^(?:page.*|perpage|cursor.*|after.*|before.*|offset|limit|start|end|continuation.*|next.*|prev.*|firstid|lastid|pagination.*|links?|contentrange|totalpages|totalpagecount|remaining|filter.*)$/;
+  const keyOf = (key) => key.toLowerCase().replace(/[-_]/g, "");
+  for (const key of url.searchParams.keys())
+    if (pageKey.test(keyOf(key)))
+      return false;
+  function partial(fields, depth = 0) {
+    for (const [key, value] of Object.entries(fields)) {
+      const name = keyOf(key);
+      if (pageKey.test(name) && value != null && value !== "")
+        return true;
+      if (/^(?:hasmore.*|hasnext.*|hasprev.*|more|partial|ispartial|truncated|istruncated|incomplete|paginated)$/.test(name) && value !== false && value !== "false")
+        return true;
+      if (/^(?:complete|iscomplete|success|ok)$/.test(name) && value !== true && value !== "true")
+        return true;
+      if (/^(?:errors?|failure|failed)$/.test(name) && value && !(Array.isArray(value) && !value.length))
+        return true;
+      if (/^(?:total|totalcount|totalmodels|totalitems|totalrecords|count)$/.test(name) && value !== rows.length && value !== String(rows.length))
+        return true;
+      if (name === "code" && ![0, "0", 200, "200"].includes(value))
+        return true;
+      if (name === "status" && !["success", "ok", 200, "200"].includes(value))
+        return true;
+      if (["meta", "metadata"].includes(name) && isPlainRecord(value) && (depth >= 2 || partial(value, depth + 1)))
+        return true;
+    }
+    return false;
+  }
+  const headers = Object.fromEntries([...response.headers].map(([key, value]) => [key.replace(/^x-/i, ""), value]));
+  if (partial(headers))
+    return false;
+  return Array.isArray(raw) || isPlainRecord(raw) && !("models" in raw && "data" in raw) && !partial(raw);
 }
 async function fetchMetadata(target, signal) {
   const endpoint = new URL(target.baseURL);
@@ -925,6 +1080,7 @@ async function fetchMetadata(target, signal) {
   const extra = !Array.isArray(raw) ? Object.fromEntries(Object.entries(raw).filter(([key]) => !["data", "models"].includes(key))) : {};
   const headers = Object.fromEntries([...response.headers].filter(([key]) => /^(?:x-)?(?:rate-?limit|quota)|^retry-after$/i.test(key)));
   return {
+    complete: completeModelList(raw, models, response, endpoint),
     models: models.slice(0, 15e3).filter((model) => Boolean(model && typeof model.id === "string")),
     headers,
     extra
@@ -1068,8 +1224,8 @@ function createAnalysis(ctx) {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       tier = body.tier;
       version = body.intelligence_index_version;
-      for (const record of normalizeAA(body)) {
-        models.push(sanitize(record, [key]));
+      for (const record2 of normalizeAA(body)) {
+        models.push(sanitize(record2, [key]));
       }
       if (body.pagination?.has_more !== true) {
         complete = true;
@@ -1106,6 +1262,18 @@ function createAnalysis(ctx) {
 // dist/server/provider-service.js
 import { createHash as createHash4 } from "node:crypto";
 
+// dist/server/inventory-reconciliation.js
+function reconcileInventory(previous, listed, complete) {
+  if (!previous)
+    return { models: listed };
+  const ids = new Set(listed.map((model) => model.id));
+  const missing = previous.missing?.filter((model) => !ids.has(model.id)) ?? [];
+  const absent = previous.models.filter((model) => !ids.has(model.id));
+  if (complete)
+    return { models: listed, missing: missing.concat(absent) };
+  return { models: listed.concat(absent), missing };
+}
+
 // dist/shared/endpoints.js
 var CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 var RESPONSES_PACKAGE = `${CHAT_PACKAGE}/responses`;
@@ -1132,22 +1300,39 @@ function detectEndpoint(metadata) {
     return void 0;
   const raw = metadata;
   const protocols = /* @__PURE__ */ new Set();
-  const values = [raw.api_type, raw.apiType, raw.endpoint, raw.endpoint_type];
-  for (const field of [raw.supported_endpoints, raw.supported_endpoint_types, raw.endpoints]) {
+  const values = [raw.api_type, raw.apiType, raw.endpoint, raw.endpoint_type, raw.endpointType, raw.recommended_api, raw.recommendedApi];
+  for (const field of [raw.supported_endpoints, raw.supported_endpoint_types, raw.supportedEndpoints, raw.supportedEndpointTypes, raw.endpoints]) {
     if (field === void 0)
       continue;
+    if (field === raw.endpoints && field && typeof field === "object" && !Array.isArray(field)) {
+      const entries = Object.entries(field);
+      if (!entries.length || entries.length > 100)
+        return void 0;
+      for (const [key, route] of entries) {
+        if (!route || typeof route !== "object" || Array.isArray(route))
+          return void 0;
+        const { status, path: path4 } = route;
+        if (status === "unsupported")
+          continue;
+        if (status !== "supported" || typeof path4 !== "string" || !path4.startsWith("/"))
+          return void 0;
+        values.push(key, path4);
+      }
+      continue;
+    }
     if (!Array.isArray(field) || field.length > 100)
       return void 0;
     values.push(...field.map((value) => field === raw.supported_endpoint_types && value === "openai" ? "chat-completions" : value));
   }
-  for (const value of values) {
-    if (value === void 0)
+  for (const token of values) {
+    if (token === void 0)
       continue;
-    if (typeof value !== "string")
+    if (typeof token !== "string")
       return void 0;
-    if (["responses", "/responses", "/v1/responses", "openai-response"].includes(value))
+    const value = token.trim().toLowerCase().replace(/\/$/, "");
+    if (["responses", "/responses", "/v1/responses", "openai-response", "openai-responses", "openai_responses", "openai_response"].includes(value))
       protocols.add("responses");
-    else if (["chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"].includes(value)) {
+    else if (["openai-chat-completions", "openai_chat_completions", "chat-completions", "chat_completions", "chat/completions", "/chat/completions", "/v1/chat/completions"].includes(value)) {
       protocols.add("chat-completions");
     } else if (["anthropic-messages", "anthropic_messages", "/messages", "/v1/messages"].includes(value)) {
       protocols.add("anthropic-messages");
@@ -3320,13 +3505,22 @@ function getLookup(signal) {
   if (!lookup) {
     const pending = loadCatalog(signal).then((catalog) => {
       const map = /* @__PURE__ */ new Map();
-      for (const provider of Object.values(catalog)) {
-        for (const model of Object.values(provider?.models ?? {})) {
-          if (typeof model?.id !== "string")
+      const add = (key, model) => map.set(key, map.has(key) ? null : model);
+      for (const [providerID, provider] of Object.entries(catalog)) {
+        const api = provider?.api;
+        for (const [route, model] of Object.entries(provider?.models ?? {})) {
+          if (!model || typeof model !== "object")
             continue;
-          const key = normalizeModelId(model.id);
-          if (!map.has(key))
-            map.set(key, model);
+          const id = model.id ?? route;
+          if (typeof id !== "string")
+            continue;
+          for (const key of /* @__PURE__ */ new Set([id, route])) {
+            add(JSON.stringify(["provider", providerID, key]), model);
+            if (typeof api === "string")
+              add(JSON.stringify(["api", api.replace(/\/+$/, ""), key]), model);
+          }
+          add(JSON.stringify(["exact", id]), model);
+          add(JSON.stringify(["generic", normalizeModelId(id)]), model);
         }
       }
       return map;
@@ -3469,7 +3663,7 @@ async function fetchEndpointModelsAndMetaOnce(baseURL, options = {}) {
   const extra = !Array.isArray(raw) ? Object.fromEntries(Object.entries(raw).filter(([key]) => !["data", "models"].includes(key))) : {};
   const respHeaders = Object.fromEntries([...res.headers].filter(([key]) => /^(?:x-)?(?:rate-?limit|quota)|^retry-after$/i.test(key)));
   const items = data.slice(0, 15e3).filter((item) => Boolean(item && typeof item.id === "string"));
-  return { items, headers: respHeaders, extra, latencyMs: Date.now() - startedAt };
+  return { items, complete: completeModelList(raw, data, res, target), headers: respHeaders, extra, latencyMs: Date.now() - startedAt };
 }
 function remoteCapabilities(item) {
   let toolCall = false;
@@ -3502,11 +3696,6 @@ function num(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : void 0;
 }
 var STATUSES = /* @__PURE__ */ new Set(["alpha", "beta", "deprecated", "active"]);
-var DEFAULT_CONTEXT = 128e3;
-var DEFAULT_OUTPUT = 4096;
-function positiveInt(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : void 0;
-}
 function finiteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : void 0;
 }
@@ -3517,7 +3706,7 @@ function normalizeModalities(value, fallback) {
   return result.length > 0 ? result : [...fallback];
 }
 async function discoverAndEnrich(baseURL, options = {}) {
-  const { items, headers, extra, latencyMs } = await fetchEndpointModelsAndMeta(baseURL, options);
+  const { items, complete, headers, extra, latencyMs } = await fetchEndpointModelsAndMeta(baseURL, options);
   if (options.signal?.aborted)
     throw new CancelledError();
   const table = await getLookup(options.signal);
@@ -3527,6 +3716,17 @@ async function discoverAndEnrich(baseURL, options = {}) {
   const nativeModels = [];
   const rawById = /* @__PURE__ */ new Map();
   const seen = /* @__PURE__ */ new Set();
+  const canonicalModel = (route) => {
+    const slash = route.indexOf("/");
+    if (slash > 0)
+      return table.get(JSON.stringify(["provider", route.slice(0, slash), route.slice(slash + 1)]));
+  };
+  const registryModel = (route) => {
+    const match = table.get(JSON.stringify(["api", baseURL.replace(/\/+$/, ""), route])) ?? table.get(JSON.stringify(["provider", options.providerID, route]));
+    if (match)
+      return match;
+    return table.get(JSON.stringify(["exact", route])) ?? canonicalModel(route) ?? table.get(JSON.stringify(["generic", normalizeModelId(route)]));
+  };
   for (const item of items) {
     const id = sanitizeModelId(item.id);
     if (!id || id.includes("#") || id.trim() !== id)
@@ -3540,14 +3740,13 @@ async function discoverAndEnrich(baseURL, options = {}) {
     rawById.set(id, stored);
     if (item.id !== id)
       rawById.set(item.id, stored);
-    const meta = table.get(normalizeModelId(id));
-    const baseLimits = id.endsWith(":free") ? table.get(normalizeModelId(id.slice(0, -5)))?.limit : void 0;
+    const meta = registryModel(item.id);
+    const canonicalID = meta?.canonical_model_id ?? item.canonical_model_id;
+    const canonical = typeof canonicalID === "string" ? canonicalModel(canonicalID) ?? registryModel(canonicalID) : void 0;
+    const base = item.id.endsWith(":free") ? registryModel(item.id.slice(0, -5)) : void 0;
     const caps = remoteCapabilities(item);
     const remoteName = typeof item.name === "string" && item.name !== item.id && !containsSecret(item.name, secrets) ? item.name : void 0;
-    const context = positiveInt(item.context_window ?? item.max_model_len ?? item.context_length) ?? positiveInt(meta?.limit?.context) ?? positiveInt(baseLimits?.context) ?? DEFAULT_CONTEXT;
-    const exactInput = positiveInt(meta?.limit?.input);
-    const output = positiveInt(item.top_provider?.max_completion_tokens ?? item.max_completion_tokens ?? item.max_output_tokens) ?? positiveInt(meta?.limit?.output) ?? (baseLimits ? Math.min(positiveInt(baseLimits.output) ?? DEFAULT_OUTPUT, context) : DEFAULT_OUTPUT);
-    const limitInput = exactInput ?? positiveInt(Math.min(positiveInt(baseLimits?.input) ?? 0, context));
+    const limit = cappedLimits(tierBudget(item.id, options.providerID, baseURL), readLimits(item), readLimits(meta), readLimits(canonical), readLimits(base));
     const cost = [];
     if (meta?.cost) {
       const ci = finiteNonNegative(meta.cost.input);
@@ -3572,11 +3771,12 @@ async function discoverAndEnrich(baseURL, options = {}) {
     const released = meta?.release_date ? Date.parse(meta.release_date) : Number.NaN;
     const rawStatus = meta?.status;
     const status = typeof rawStatus === "string" && STATUSES.has(rawStatus) ? rawStatus : "active";
+    const endpoint = detectEndpoint(item);
     nativeModels.push({
       id,
       // Keep local refs stable for saved selections, but route with the provider's exact ID.
       ...item.id !== id && /^[\p{L}\p{N}/_:.@~\[\]-]{1,1024}$/u.test(item.id) ? { upstreamID: item.id } : {},
-      ...detectEndpoint(item) ? { endpoint: detectEndpoint(item) } : {},
+      ...endpoint ? { endpoint } : {},
       name: options.displayStyle === "name" ? remoteName ?? meta?.name ?? id : id,
       ...typeof meta?.family === "string" && meta.family.length > 0 ? { family: meta.family } : {},
       capabilities: {
@@ -3584,17 +3784,13 @@ async function discoverAndEnrich(baseURL, options = {}) {
         input: normalizeModalities(meta?.modalities?.input, ["text"]),
         output: normalizeModalities(meta?.modalities?.output, ["text"])
       },
-      limit: {
-        context,
-        ...limitInput !== void 0 ? { input: limitInput } : {},
-        output
-      },
+      limit,
       cost,
       released: Number.isFinite(released) ? released : 0,
       status
     });
   }
-  return { nativeModels, rawById, headers, extra, latencyMs, fetchedAt: Date.now() };
+  return { nativeModels, complete: complete && nativeModels.length === items.length, rawById, headers, extra, latencyMs, fetchedAt: Date.now() };
 }
 function applyNativeModel(draft, model) {
   draft.modelID = model.upstreamID ?? model.id;
@@ -3614,11 +3810,7 @@ function applyNativeModel(draft, model) {
     input: [...model.capabilities.input],
     output: [...model.capabilities.output]
   };
-  draft.limit = {
-    context: model.limit.context,
-    ...model.limit.input !== void 0 ? { input: model.limit.input } : {},
-    output: model.limit.output
-  };
+  draft.limit = resolveLimits(readLimits({ limit: draft.limit }), model.limit);
   draft.cost = model.cost.map((cost) => ({
     input: cost.input,
     output: cost.output,
@@ -3668,24 +3860,42 @@ function normalizeBaseURL(raw) {
 function sourceOf(baseURL, pkg, integrationID) {
   return JSON.stringify([normalizeBaseURL(baseURL), pkg || NATIVE_PACKAGE, integrationID]);
 }
+function requestFingerprint(source, key, headers = {}) {
+  return createHash4("sha256").update(JSON.stringify([source, key, Object.entries(headers).sort()])).digest("hex");
+}
 function checkpoint(signal) {
   if (signal.aborted)
     throw new CancelledError();
 }
 function createProviderService(host, options, store, emitEvent) {
   const inventory = /* @__PURE__ */ new Map();
+  const metadataCache = /* @__PURE__ */ new Map();
   const inventoryCachePath = path3.join(process.env.XDG_CACHE_HOME || path3.join(os3.homedir() || os3.tmpdir(), ".cache"), "opencode-model-studio", "provider-inventory.json");
   if (host.provider?.transform && host.model?.transform) {
     try {
       const raw = JSON.parse(fs3.readFileSync(inventoryCachePath, "utf8"));
       if (isRecord(raw)) {
         for (const [id, item] of Object.entries(raw)) {
-          if (isRecord(item) && typeof item.source === "string" && typeof item.baseURL === "string" && Array.isArray(item.models) && item.models.length > 0) {
+          if (!isRecord(item))
+            continue;
+          const history = item.history;
+          if (isRecord(history) && typeof history.fingerprint === "string" && Array.isArray(history.seen) && Array.isArray(history.missing)) {
+            metadataCache.set(id, {
+              fingerprint: history.fingerprint,
+              time: 0,
+              result: { status: "API metadata not loaded yet" },
+              history: { seen: new Set(history.seen), missing: new Set(history.missing) }
+            });
+          }
+          if (typeof item.source === "string" && typeof item.baseURL === "string" && Array.isArray(item.models) && (item.models.length > 0 || Array.isArray(item.missing) && item.missing.length > 0)) {
             inventory.set(id, {
               source: item.source,
+              legacyLimits: item.limitsVersion !== 2,
               credential: "",
               baseURL: item.baseURL,
               models: item.models,
+              missing: Array.isArray(item.missing) ? item.missing.filter((m) => isRecord(m) && typeof m.id === "string") : [],
+              fingerprint: typeof item.fingerprint === "string" ? item.fingerprint : void 0,
               refreshedAt: typeof item.refreshedAt === "number" ? item.refreshedAt : 0
             });
           }
@@ -3698,16 +3908,24 @@ function createProviderService(host, options, store, emitEvent) {
     if (!host.provider?.transform || !host.model?.transform)
       return;
     try {
-      const snapshot = {};
+      const snapshot = /* @__PURE__ */ Object.create(null);
       for (const [id, entry] of inventory) {
-        if (entry.models.length === 0)
+        if (!entry.models.length && !entry.missing?.length || urlSecrets(entry.baseURL).length)
           continue;
         snapshot[id] = {
+          limitsVersion: entry.legacyLimits ? void 0 : 2,
           source: entry.source,
           baseURL: entry.baseURL,
           models: entry.models,
+          missing: entry.missing,
+          fingerprint: entry.fingerprint,
           refreshedAt: entry.refreshedAt
         };
+      }
+      for (const [id, { fingerprint: fingerprint2, history }] of metadataCache) {
+        if (!history)
+          continue;
+        (snapshot[id] ??= {}).history = { fingerprint: fingerprint2, seen: [...history.seen], missing: [...history.missing] };
       }
       fs3.mkdirSync(path3.dirname(inventoryCachePath), { recursive: true, mode: 448 });
       fs3.writeFileSync(inventoryCachePath, JSON.stringify(snapshot), { mode: 384 });
@@ -3715,7 +3933,6 @@ function createProviderService(host, options, store, emitEvent) {
     }
   }
   const lastErrors = /* @__PURE__ */ new Map();
-  const metadataCache = /* @__PURE__ */ new Map();
   const pending = /* @__PURE__ */ new Map();
   const prepared = /* @__PURE__ */ new Map();
   const attempted = /* @__PURE__ */ new Set();
@@ -3753,17 +3970,19 @@ function createProviderService(host, options, store, emitEvent) {
   let cachedDisplayStyle = options.displayStyle;
   let cachedDiscoverOverrides = {};
   let cachedModelEndpoints = {};
+  const configuredLimits = /* @__PURE__ */ new Map();
   const configuredModelPackages = /* @__PURE__ */ new Map();
   function endpointInfo(model, providerPackage, configuredPackage) {
     const ref = JSON.stringify([model.providerID, model.id]);
     const mode = cachedModelEndpoints[ref] ?? "auto";
     configuredPackage ??= configuredModelPackages.get(ref);
     const entry = inventory.get(model.providerID);
-    const detected = entry?.source === candidates.get(model.providerID)?.source ? entry?.models.find((item) => item.id === model.id)?.endpoint : void 0;
+    const hint = entry?.source === candidates.get(model.providerID)?.source ? entry?.models.find((item) => item.id === model.id)?.endpoint : void 0;
+    const detected = hint === "responses" || hint === "chat-completions" ? hint : null;
     return {
       mode,
       effective: packageProtocol(model.package ?? providerPackage) ?? null,
-      detected: detected === "responses" || detected === "chat-completions" ? detected : null,
+      detected,
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
       editable: packageProtocol(providerPackage) !== void 0 && packageProtocol(model.package ?? providerPackage) !== void 0
     };
@@ -3784,14 +4003,9 @@ function createProviderService(host, options, store, emitEvent) {
       if (!model) {
         const configured = configuredModelPackages.get(JSON.stringify([input.providerID, input.modelID]));
         const override = cachedModelEndpoints[JSON.stringify([input.providerID, input.modelID])] ?? "auto";
-        const effective = override === "auto" || override === "provider-default" ? packageProtocol(provider.package) ?? null : override;
-        return {
-          mode: override,
-          effective: configured ? packageProtocol(configured) ?? effective : effective,
-          detected: null,
-          source: override !== "auto" ? "manual" : configured ? "configured" : "provider",
-          editable: packageProtocol(provider.package) !== void 0
-        };
+        const info = endpointInfo({ providerID: input.providerID, id: input.modelID }, provider.package, configured);
+        const effective = override === "auto" ? configured ? packageProtocol(configured) : info.detected ?? info.effective : override === "provider-default" ? info.effective : override;
+        return { ...info, effective: effective ?? null };
       }
       return endpointInfo(model, provider.package);
     } catch {
@@ -3861,9 +4075,9 @@ ${candidate.source}`;
     promise.then(() => background.delete(promise), () => background.delete(promise));
     return promise;
   }
-  function explicitModels(id, record) {
+  function explicitModels(id, record2) {
     const ours = injected.get(id);
-    for (const modelID of record.models.keys()) {
+    for (const modelID of record2.models.keys()) {
       if (!ours?.has(modelID))
         return true;
     }
@@ -3872,12 +4086,12 @@ ${candidate.source}`;
   function selectCandidates(records) {
     const next = /* @__PURE__ */ new Map();
     const known = /* @__PURE__ */ new Map();
-    for (const record of records) {
-      const id = record.provider.id;
-      const baseURL = stringSetting(record.provider.settings, "baseURL");
-      const integrationID = record.provider.integrationID ?? id;
-      const settingsKey = stringSetting(record.provider.settings, "apiKey");
-      const pkg = record.provider.package;
+    for (const record2 of records) {
+      const id = record2.provider.id;
+      const baseURL = stringSetting(record2.provider.settings, "baseURL");
+      const integrationID = record2.provider.integrationID ?? id;
+      const settingsKey = stringSetting(record2.provider.settings, "apiKey");
+      const pkg = record2.provider.package;
       known.set(id, {
         id,
         integrationID,
@@ -3895,7 +4109,7 @@ ${candidate.source}`;
       if (discoverFlag !== true) {
         if (NATIVE_DISCOVERY.has(id))
           continue;
-        if (explicitModels(id, record))
+        if (explicitModels(id, record2))
           continue;
       }
       next.set(id, {
@@ -3911,6 +4125,8 @@ ${candidate.source}`;
   }
   function drop(id) {
     inventory.delete(id);
+    metadataCache.delete(id);
+    invalidateCatalogCache();
     lastErrors.delete(id);
     for (const key of [...attempted]) {
       if (key.startsWith(`${id}
@@ -3931,7 +4147,10 @@ ${candidate.source}`;
         injected = next;
         return;
       }
+      configuredLimits.clear();
       for (const [id, entry] of inventory) {
+        if (entry.fingerprint && !entry.credential)
+          continue;
         const added = pending.get(id);
         if (added) {
           if (added.source !== entry.source)
@@ -3954,7 +4173,22 @@ ${candidate.source}`;
         }
         const ids = /* @__PURE__ */ new Set();
         for (const model of entry.models) {
-          editor.models.update(id, model.id, (draft) => applyNativeModel(draft, model));
+          editor.models.update(id, model.id, (draft) => {
+            const original = draft.limit;
+            const explicit = readLimits({ limit: original });
+            if (original)
+              configuredLimits.set(JSON.stringify([id, model.id]), explicit);
+            applyNativeModel(draft, model);
+            const tier = tierBudget(model.upstreamID ?? model.id, id, entry.baseURL);
+            if (tier)
+              draft.limit = cappedLimits(tier, explicit, entry.legacyLimits ? {} : model.limit);
+            else if (entry.legacyLimits) {
+              if (original)
+                draft.limit = original;
+              else
+                delete draft.limit;
+            }
+          });
           ids.add(model.id);
         }
         next.set(id, ids);
@@ -4014,7 +4248,7 @@ ${candidate.source}`;
         if (!attempted.has(attemptKey(candidate)))
           patch.discover = true;
       }
-      if (external && inventory.size > 0)
+      if (inventory.size > 0 && (external || [...next.keys()].some((id) => inventory.get(id)?.credential === "")))
         patch.verify = true;
       if (external && pending.size > 0)
         patch.pending = true;
@@ -4030,9 +4264,22 @@ ${candidate.source}`;
       }
       configuredModelPackages.clear();
       for (const model of editor.list()) {
-        const record = editor.provider.get(model.providerID);
-        const providerPackage = record?.provider?.package;
-        const configuredPackage = record?.models?.get(model.id)?.package ?? model.package;
+        const record2 = editor.provider.get(model.providerID);
+        const providerPackage = record2?.provider?.package;
+        const raw = record2?.models?.get(model.id);
+        const configuredPackage = raw?.package ?? (model.package !== providerPackage ? model.package : void 0);
+        const ref = JSON.stringify([model.providerID, model.id]);
+        if (!injected.get(model.providerID)?.has(model.id)) {
+          if (raw?.limit)
+            configuredLimits.set(ref, readLimits(raw));
+          else
+            configuredLimits.delete(ref);
+        }
+        const tier = tierBudget(model.modelID ?? model.id, model.providerID, record2?.provider?.settings?.baseURL);
+        if (tier)
+          editor.update(model.providerID, model.id, (draft) => {
+            draft.limit = cappedLimits(tier, configuredLimits.get(ref) ?? {}, readLimits(draft));
+          });
         if (typeof configuredPackage === "string")
           configuredModelPackages.set(JSON.stringify([model.providerID, model.id]), configuredPackage);
         const info = endpointInfo(model, providerPackage, configuredPackage);
@@ -4251,25 +4498,34 @@ ${candidate.source}`;
     facts = mergedFacts;
   }
   async function verifyConnections(signal) {
-    let dropped = false;
+    let changed = false;
     for (const [id, entry] of [...inventory]) {
       const candidate = candidates.get(id);
       if (!candidate)
         continue;
       let identity;
       try {
-        identity = await credentialIdentity(candidate);
+        const resolved = await executionCredential(candidate);
+        if (entry.fingerprint && requestFingerprint(candidate.source, resolved.key) !== entry.fingerprint)
+          identity = "unavailable";
+        else
+          identity = resolved.identity;
       } catch {
         identity = "unavailable";
       }
       checkpoint(signal);
-      if (inventory.get(id) !== entry || entry.credential === "" || identity === entry.credential)
+      if (inventory.get(id) !== entry || identity === entry.credential)
         continue;
+      if (!entry.credential && identity !== "unavailable") {
+        entry.credential = identity;
+        changed = true;
+        continue;
+      }
       drop(id);
       lastErrors.set(id, `${id}: active connection changed; models discovered with previous connection were removed`);
-      dropped = true;
+      changed = true;
     }
-    return dropped;
+    return changed;
   }
   async function credentialIdentity(target) {
     let connection;
@@ -4305,7 +4561,7 @@ ${candidate.source}`;
     return { identity, ...target.settingsKey ? { key: target.settingsKey } : {} };
   }
   function cacheDiscoveryMetadata(candidate, apiKey, extra, headers, rawById, fetchedAt, secrets) {
-    const fp = createHash4("sha256").update(JSON.stringify([candidate.baseURL, apiKey, {}, void 0])).digest("hex");
+    const fp = requestFingerprint(candidate.source, apiKey);
     const sanitizedModels = /* @__PURE__ */ new Map();
     for (const [id, raw] of rawById) {
       sanitizedModels.set(id, sanitize(raw, secrets));
@@ -4327,24 +4583,34 @@ ${candidate.source}`;
   async function discoverCandidate(candidate, signal) {
     const secrets = [candidate.settingsKey, ...urlSecrets(candidate.baseURL)].filter((v) => Boolean(v));
     let identity;
+    let fp;
     try {
       const credential = await executionCredential(candidate);
       identity = credential.identity;
+      fp = requestFingerprint(candidate.source, credential.key);
       if (credential.key)
         secrets.push(credential.key);
       checkpoint(signal);
       const output = await discoverAndEnrich(candidate.baseURL, {
+        providerID: candidate.id,
         ...credential.key ? { apiKey: credential.key } : {},
         signal,
         displayStyle: candidate.displayStyle,
         secrets
       });
       cacheDiscoveryMetadata(candidate, credential.key, output.extra, output.headers, output.rawById, output.fetchedAt, secrets);
-      return { ok: true, candidate, identity, models: output.nativeModels };
+      return {
+        ok: true,
+        candidate,
+        identity,
+        models: output.nativeModels,
+        fingerprint: fp,
+        complete: output.complete === true
+      };
     } catch (error) {
       if (signal.aborted)
         throw new CancelledError();
-      return { ok: false, candidate, ...identity ? { identity } : {}, message: safeMessage(error, secrets) };
+      return { ok: false, candidate, fingerprint: fp, ...identity ? { identity } : {}, message: safeMessage(error, secrets) };
     }
   }
   function statusList() {
@@ -4424,7 +4690,7 @@ ${candidate.source}`;
         continue;
       }
       const previous = inventory.get(id);
-      const keep2 = previous !== void 0 && previous.source === source && (previous.credential === "" || outcome.identity !== void 0 && previous.credential === outcome.identity);
+      const keep2 = previous !== void 0 && previous.source === source && (!previous.fingerprint || previous.fingerprint === outcome.fingerprint) && (previous.credential === "" || outcome.identity !== void 0 && previous.credential === outcome.identity);
       if (previous && !keep2 && (!outcome.ok || outcome.models.length === 0)) {
         inventory.delete(id);
         changed = true;
@@ -4448,7 +4714,8 @@ ${candidate.source}`;
         source,
         credential: outcome.identity,
         baseURL: outcome.candidate.baseURL,
-        models: outcome.models,
+        fingerprint: outcome.fingerprint,
+        ...reconcileInventory(keep2 && previous.fingerprint ? previous : void 0, outcome.models, outcome.complete),
         refreshedAt: Date.now()
       });
       updated.push(id);
@@ -4663,6 +4930,7 @@ ${candidate.source}`;
     let discovered;
     try {
       discovered = await discoverAndEnrich(baseURL, {
+        providerID: id,
         ...apiKey ? { apiKey } : {},
         signal,
         displayStyle: effectiveDisplayStyle(id),
@@ -4708,11 +4976,14 @@ ${candidate.source}`;
     const savedPkg = isRecord(fileEntry) && typeof fileEntry.package === "string" ? fileEntry.package : NATIVE_PACKAGE;
     const source = sourceOf(baseURL, savedPkg, target.integrationID);
     const savedSource = source;
+    const previous = inventory.get(id);
+    const fp = requestFingerprint(source, apiKey);
     const entry = {
       source,
       credential: identity,
       baseURL,
-      models: discovered.nativeModels,
+      fingerprint: fp,
+      ...reconcileInventory(previous?.fingerprint === fp ? previous : void 0, discovered.nativeModels, discovered.complete),
       refreshedAt: discovered.fetchedAt
     };
     const fileSaved = async () => {
@@ -4758,8 +5029,13 @@ ${source}`);
     }
     cacheDiscoveryMetadata({ id, baseURL, integrationID: target.integrationID, displayStyle: effectiveDisplayStyle(id), source }, apiKey, discovered.extra, discovered.headers, discovered.rawById, discovered.fetchedAt, secrets);
     if (!live) {
+      if (candidates.get(id)?.source === source) {
+        prepared.delete(id);
+        inventory.set(id, entry);
+      }
       await reloadHost(signal);
     }
+    saveInventoryCache();
     scheduleReconcile({ verify: true });
     notifyEvent("providersUpdated", { updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
     notifyEvent("catalogUpdated", { updatedAt: (/* @__PURE__ */ new Date()).toISOString(), modelCount: discovered.nativeModels.length });
@@ -4798,7 +5074,7 @@ ${source}`);
       pending.delete(id);
       prepared.delete(id);
       drop(id);
-      metadataCache.delete(id);
+      saveInventoryCache();
       await reloadHost(signal);
       notifyEvent("providersUpdated", { updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
       notifyEvent("catalogUpdated", { updatedAt: (/* @__PURE__ */ new Date()).toISOString(), modelCount: 0 });
@@ -5182,13 +5458,16 @@ ${source}`);
     }
     for (const provider of providers)
       collect(provider.settings);
-    const firstModelByProvider = /* @__PURE__ */ new Map();
+    const modelsByProvider = /* @__PURE__ */ new Map();
     for (const model of models) {
-      if (!firstModelByProvider.has(model.providerID))
-        firstModelByProvider.set(model.providerID, model);
+      const group = modelsByProvider.get(model.providerID);
+      if (group)
+        group.push(model);
+      else
+        modelsByProvider.set(model.providerID, [model]);
     }
-    const targets = await Promise.all(providers.filter((p) => firstModelByProvider.has(p.id)).map(async (provider) => {
-      const model = firstModelByProvider.get(provider.id);
+    const targets = await Promise.all(providers.filter((p) => modelsByProvider.has(p.id) || inventory.get(p.id)?.missing?.length).map(async (provider) => {
+      const model = modelsByProvider.get(provider.id)?.[0];
       const target = {
         provider,
         baseURL: provider.settings?.baseURL,
@@ -5222,18 +5501,29 @@ ${source}`);
     }));
     const secretList = [...secrets];
     const results = /* @__PURE__ */ new Map();
+    const matchingInventory = /* @__PURE__ */ new Map();
+    const missingConfigured = /* @__PURE__ */ new Map();
+    let inventoryChanged = false;
+    let historyChanged = false;
     let cursor = 0;
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, async () => {
       while (cursor < targets.length) {
         signal.throwIfAborted();
         const target = targets[cursor++];
         const id = target.provider.id;
-        const fp = createHash4("sha256").update(JSON.stringify([target.baseURL, target.apiKey, target.headers, target.skip])).digest("hex");
         const previous = metadataCache.get(id);
         if (target.skip) {
           results.set(id, { status: target.skip });
           continue;
         }
+        const source = sourceOf(target.baseURL, target.provider.package, target.provider.integrationID ?? id);
+        const fp = requestFingerprint(source, target.apiKey, target.headers);
+        const entry = inventory.get(id);
+        if (entry?.fingerprint === fp)
+          matchingInventory.set(id, entry);
+        let history = previous?.fingerprint === fp ? previous.history : void 0;
+        if (history?.missing.size)
+          missingConfigured.set(id, history.missing);
         if (!input.refresh && previous?.fingerprint === fp && Date.now() - previous.time < METADATA_CACHE_TTL) {
           results.set(id, previous.result);
           continue;
@@ -5245,6 +5535,45 @@ ${source}`);
         let result;
         try {
           const raw = await fetchMetadata({ baseURL: target.baseURL, headers: target.headers, apiKey: target.apiKey }, signal);
+          signal.throwIfAborted();
+          if (metadataCache.get(id) !== previous || inventory.get(id) !== entry)
+            continue;
+          const listed = new Set(raw.models.map((model) => model.id));
+          const complete = raw.complete === true && listed.size > 0;
+          if (entry?.fingerprint === fp) {
+            const known = entry.models.concat(entry.missing ?? []);
+            const active = known.filter((model) => listed.has(model.upstreamID ?? model.id));
+            const next = reconcileInventory(entry, active, complete);
+            if (next.models.length !== entry.models.length || next.models.some((model, i) => model !== entry.models[i])) {
+              const updated = { ...entry, ...next };
+              inventory.set(id, updated);
+              matchingInventory.set(id, updated);
+              inventoryChanged = true;
+            }
+          }
+          const seen = /* @__PURE__ */ new Set();
+          const missing = /* @__PURE__ */ new Set();
+          for (const model of modelsByProvider.get(id) ?? []) {
+            if (injected.get(id)?.has(model.id))
+              continue;
+            const upstream = model.modelID ?? model.id;
+            const key = fingerprint(upstream);
+            if (listed.has(upstream))
+              seen.add(key);
+            else if (history?.seen.has(key)) {
+              seen.add(key);
+              if (complete || history.missing.has(key))
+                missing.add(key);
+            }
+          }
+          if (seen.size || history) {
+            history = { seen, missing };
+            if (missing.size)
+              missingConfigured.set(id, missing);
+            else
+              missingConfigured.delete(id);
+            historyChanged = true;
+          }
           const limits = sanitize(Object.fromEntries(Object.entries(raw.extra).filter(([key]) => /quota|rate.?limit|allowance|remaining|reset|budget|credit|^limits$/.test(key))), secretList);
           limits.responseLimits = sanitize(raw.headers, secretList);
           result = {
@@ -5256,6 +5585,8 @@ ${source}`);
           };
         } catch (error) {
           signal.throwIfAborted();
+          if (metadataCache.get(id) !== previous || inventory.get(id) !== entry)
+            continue;
           const message = error instanceof Error ? error.message : "";
           const status = /^HTTP \d+$|^Model response exceeds 8 MiB$|^Unrecognized model response$/.test(message) ? message : "Metadata unavailable (timeout, network or invalid response)";
           if (previous?.fingerprint === fp && previous.result.models) {
@@ -5264,7 +5595,7 @@ ${source}`);
             result = { status };
           }
         }
-        metadataCache.set(id, { fingerprint: fp, time: Date.now(), result });
+        metadataCache.set(id, { fingerprint: fp, time: Date.now(), result, history });
         results.set(id, result);
       }
     }));
@@ -5272,13 +5603,36 @@ ${source}`);
       if (!targets.some((t) => t.provider.id === id))
         metadataCache.delete(id);
     }
+    if (inventoryChanged || historyChanged) {
+      saveInventoryCache();
+      invalidateCatalogCache();
+    }
+    if (inventoryChanged) {
+      invalidateProvidersCache();
+      await reloadHost(signal);
+    }
     const providerByID = new Map(providers.map((p) => [p.id, p]));
     const registry = cachedRegistryLinks();
-    const rows = models.filter((m) => m.enabled !== false).map((model) => {
+    const catalogModels = [...inventoryChanged && host.model ? (await host.model.list()).data : models];
+    const withdrawn = /* @__PURE__ */ new Set();
+    for (const [providerID, entry] of matchingInventory) {
+      if (!entry.missing?.length || entry !== inventory.get(providerID))
+        continue;
+      const hostIDs = new Set(catalogModels.filter((m) => m.providerID === providerID).map((m) => m.id));
+      for (const model of entry.missing) {
+        const ref = JSON.stringify([providerID, model.id]);
+        withdrawn.add(ref);
+        if (!hostIDs.has(model.id))
+          catalogModels.push({ ...model, providerID, modelID: model.upstreamID });
+      }
+    }
+    const rows = catalogModels.filter((m) => m.enabled !== false).map((model) => {
       const remote = results.get(model.providerID)?.models?.get(model.id);
       const linked = registry?.get(`${model.providerID}/${model.id}`);
       const metadata = linked && !remote?.canonical_model_id ? { id: model.id, ...remote, canonical_model_id: linked } : remote;
-      return normalizeModel(model, providerByID.get(model.providerID) ?? {}, metadata, secretList, input.compact ? { skipSelectionKey: true } : void 0);
+      const ref = JSON.stringify([model.providerID, model.id]);
+      const row = normalizeModel(model, providerByID.get(model.providerID) ?? {}, metadata, secretList, { skipSelectionKey: input.compact, configured: configuredLimits.get(ref) });
+      return withdrawn.has(ref) || missingConfigured.get(model.providerID)?.has(fingerprint(model.modelID ?? model.id)) ? { ...row, missingFromProvider: true } : row;
     });
     let usage = null;
     try {
@@ -5362,6 +5716,8 @@ ${source}`);
           if (lifetime.signal.aborted)
             break;
           if (event.type === "credential.updated" || event.type === "credential.switched") {
+            invalidateCatalogCache();
+            invalidateProvidersCache();
             scheduleReconcile({ verify: true });
           }
           if (event.type === "config.updated") {
@@ -7604,6 +7960,10 @@ var verifiedIdentityAliases = new Map(Object.entries(aa_aliases_default));
 
 // dist/server/storage.js
 var SETTINGS_KEY = "studio:settings:v1";
+var QUICK_TESTS_KEY = "studio:quick-tests:v1";
+var QUICK_TEST_LIMIT = 500;
+var HIDDEN_PROVIDER_LIMIT = 2e3;
+var HIDDEN_MODEL_LIMIT = 5e3;
 var MODEL_ENDPOINTS_KEY = "studio:model-endpoints:v1";
 var VERIFICATION_KEY = "studio:verification:v1";
 var STYLE_BANK_KEY = "studio:style-bank:v1";
@@ -7621,6 +7981,83 @@ function boundedId(value, max, allowEmpty = false) {
     return null;
   return value;
 }
+function normalizeQuickTest(raw, checkedAt) {
+  if (!isRecord2(raw) || typeof checkedAt !== "number" || !Number.isSafeInteger(checkedAt) || checkedAt <= 0)
+    return null;
+  const providerID = boundedId(raw.providerID, 128);
+  const modelID = boundedId(raw.modelID, 1024);
+  if (!providerID || !modelID || modelRef({ providerID, id: modelID }).length > 2048)
+    return null;
+  const { status, completionTokens, tokensPerSecond, estimated, httpStatus: httpStatus2, timeout } = raw;
+  if (status !== "success" && status !== "error")
+    return null;
+  if (completionTokens !== void 0 && (typeof completionTokens !== "number" || !Number.isSafeInteger(completionTokens) || completionTokens < 0))
+    return null;
+  if (tokensPerSecond !== void 0 && (typeof tokensPerSecond !== "number" || !Number.isFinite(tokensPerSecond) || tokensPerSecond < 0))
+    return null;
+  if (estimated !== void 0 && typeof estimated !== "boolean")
+    return null;
+  if (httpStatus2 !== void 0 && (typeof httpStatus2 !== "number" || !Number.isInteger(httpStatus2) || httpStatus2 < 100 || httpStatus2 > 599))
+    return null;
+  if (timeout !== void 0 && typeof timeout !== "boolean")
+    return null;
+  return {
+    providerID,
+    modelID,
+    status,
+    checkedAt,
+    ...completionTokens !== void 0 && { completionTokens },
+    ...tokensPerSecond !== void 0 && { tokensPerSecond },
+    ...estimated !== void 0 && { estimated },
+    ...httpStatus2 !== void 0 && { httpStatus: httpStatus2 },
+    ...timeout !== void 0 && { timeout }
+  };
+}
+function canonicalModelRef(ref) {
+  if (typeof ref !== "string" || ref.length > 2048 || CONTROL_CHARS.test(ref))
+    return null;
+  try {
+    const parsed = JSON.parse(ref);
+    if (!Array.isArray(parsed) || parsed.length !== 2)
+      return null;
+    const providerID = boundedId(parsed[0], 128);
+    const id = boundedId(parsed[1], 1024);
+    if (!providerID || !id)
+      return null;
+    const canonical = modelRef({ providerID, id });
+    return canonical.length <= 2048 ? canonical : null;
+  } catch {
+    return null;
+  }
+}
+function updateVisibility(current, patch, kind) {
+  if (patch === void 0)
+    return current ?? [];
+  const invalid = () => Object.assign(new Error(`Invalid ${kind} visibility update.`), { code: "invalid_input" });
+  if (!isRecord2(patch) || typeof patch.hidden !== "boolean" || Object.keys(patch).some((k) => k !== "providerID" && k !== "hidden" && !(kind === "model" && k === "modelID")))
+    throw invalid();
+  const providerID = boundedId(patch.providerID, 128);
+  if (!providerID)
+    throw invalid();
+  let key = providerID;
+  if (kind === "model") {
+    const id = boundedId(patch.modelID, 1024);
+    if (!id)
+      throw invalid();
+    key = modelRef({ providerID, id });
+    if (key.length > 2048)
+      throw invalid();
+  }
+  const hidden = new Set(current);
+  if (patch.hidden)
+    hidden.add(key);
+  else
+    hidden.delete(key);
+  if (hidden.size > (kind === "model" ? HIDDEN_MODEL_LIMIT : HIDDEN_PROVIDER_LIMIT)) {
+    throw Object.assign(new Error(`Hidden ${kind} limit reached.`), { code: "invalid_input" });
+  }
+  return [...hidden];
+}
 function sanitizeAaMatches(raw) {
   if (!isRecord2(raw))
     return {};
@@ -7630,25 +8067,8 @@ function sanitizeAaMatches(raw) {
     if (accepted >= AA_MATCHES_LIMIT)
       break;
     const aaId = boundedId(value, 512);
-    if (!aaId || ref.length > 2048 || CONTROL_CHARS.test(ref))
-      continue;
-    let providerID;
-    let modelID;
-    try {
-      const parsed = JSON.parse(ref);
-      if (!Array.isArray(parsed) || parsed.length !== 2)
-        continue;
-      const provider = boundedId(parsed[0], 128);
-      const model = boundedId(parsed[1], 1024);
-      if (!provider || !model)
-        continue;
-      providerID = provider;
-      modelID = model;
-    } catch {
-      continue;
-    }
-    const canonical = modelRef({ providerID, id: modelID });
-    if (canonical.length > 2048)
+    const canonical = canonicalModelRef(ref);
+    if (!aaId || !canonical)
       continue;
     if (!(canonical in matches))
       accepted++;
@@ -7721,6 +8141,8 @@ function defaultSettings(options) {
     defaultProviderScope: "global",
     displayStyle: options.displayStyle,
     providerDiscoverOverrides: {},
+    hiddenProviderIDs: [],
+    hiddenModelRefs: [],
     aaMatches: {}
   };
 }
@@ -7742,6 +8164,8 @@ function sanitizeSettings(raw, fallback) {
     defaultProviderScope: scope(raw.defaultProviderScope) ?? fallback.defaultProviderScope,
     displayStyle: style(raw.displayStyle) ?? fallback.displayStyle,
     providerDiscoverOverrides: overrides,
+    hiddenProviderIDs: Array.isArray(raw.hiddenProviderIDs) ? [...new Set(raw.hiddenProviderIDs.filter((id) => boundedId(id, 128) !== null))].slice(0, HIDDEN_PROVIDER_LIMIT) : [],
+    hiddenModelRefs: Array.isArray(raw.hiddenModelRefs) ? [...new Set(raw.hiddenModelRefs.map(canonicalModelRef).filter((ref) => ref !== null))].slice(0, HIDDEN_MODEL_LIMIT) : [],
     aaMatches: sanitizeAaMatches(raw.aaMatches)
   };
 }
@@ -7934,8 +8358,11 @@ var StudioStore = class {
   }
   async updateSettings(patch) {
     return this.serialize(async () => {
-      const current = await this.getSettings();
-      const { aaMatch, aaMatchBatch, ...rest } = patch ?? {};
+      const current = this.backend ? sanitizeSettings(await this.backend.get(SETTINGS_KEY), this.defaults) : await this.getSettings();
+      const { aaMatch, aaMatchBatch, providerVisibility, modelVisibility, ...rest } = patch ?? {};
+      if (Object.hasOwn(rest, "hiddenProviderIDs") || Object.hasOwn(rest, "hiddenModelRefs")) {
+        throw Object.assign(new Error("Update one provider or model at a time."), { code: "invalid_input" });
+      }
       const aaMatches = { ...current.aaMatches ?? {} };
       const pendingPatches = [];
       if (aaMatch !== void 0)
@@ -7962,6 +8389,8 @@ var StudioStore = class {
         ...current,
         ...rest,
         providerDiscoverOverrides: rest.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
+        hiddenProviderIDs: updateVisibility(current.hiddenProviderIDs, providerVisibility, "provider"),
+        hiddenModelRefs: updateVisibility(current.hiddenModelRefs, modelVisibility, "model"),
         aaMatches
       }, this.defaults);
       if (this.backend) {
@@ -8007,6 +8436,36 @@ var StudioStore = class {
         next[ref] = mode;
       await this.backend.set(MODEL_ENDPOINTS_KEY, next);
       return next;
+    });
+  }
+  async listQuickTests() {
+    const raw = await this.backend?.get(QUICK_TESTS_KEY);
+    if (!isRecord2(raw))
+      return {};
+    const entries = [];
+    for (const [ref, value] of Object.entries(raw)) {
+      if (!isRecord2(value))
+        continue;
+      const record2 = normalizeQuickTest(value, value.checkedAt);
+      if (record2 && ref === modelRef({ providerID: record2.providerID, id: record2.modelID }))
+        entries.push([ref, record2]);
+    }
+    entries.sort((a, b) => b[1].checkedAt - a[1].checkedAt);
+    return Object.fromEntries(entries.slice(0, QUICK_TEST_LIMIT));
+  }
+  async saveQuickTest(input) {
+    return this.serialize(async () => {
+      const record2 = normalizeQuickTest(input, Date.now());
+      if (!record2)
+        throw Object.assign(new Error("Invalid quick test result."), { code: "invalid_input" });
+      if (!this.backend)
+        throw new Error("Persistent quick test storage unavailable");
+      const records = await this.listQuickTests();
+      const ref = modelRef({ providerID: record2.providerID, id: record2.modelID });
+      delete records[ref];
+      const retained = Object.fromEntries(Object.entries(records).slice(0, QUICK_TEST_LIMIT - 1));
+      await this.backend.set(QUICK_TESTS_KEY, { [ref]: record2, ...retained });
+      return record2;
     });
   }
   async listVerifications() {
@@ -8812,9 +9271,9 @@ var plugin = {
         if (!entry.mismatch && entry.modelID) {
           entry.mismatch = classifyVerificationMismatch({ id: entry.modelID }, entry.matches?.[0] ?? null, entry.decision ?? null);
         }
-        const record = await store.saveVerification(input.ref, entry);
-        emitRpcEvent?.("verificationUpdated", { ref: input.ref, checkedAt: record.checkedAt });
-        return { ok: true, record };
+        const record2 = await store.saveVerification(input.ref, entry);
+        emitRpcEvent?.("verificationUpdated", { ref: input.ref, checkedAt: record2.checkedAt });
+        return { ok: true, record: record2 };
       },
       async verificationImport(input) {
         const result = await store.importVerifications(input.records);
@@ -8845,6 +9304,12 @@ var plugin = {
       async styleBankRemove(input) {
         const bank = await store.removeStyleTemplate(input.id);
         return { ok: true, bank };
+      },
+      async quickTestList() {
+        return { records: await store.listQuickTests() };
+      },
+      async quickTestSave(input) {
+        return { record: await store.saveQuickTest(input) };
       },
       settingsGet() {
         return store.getSettings();
