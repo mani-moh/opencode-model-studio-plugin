@@ -84,12 +84,12 @@ export function ModelInspector(props: {
   const intel = createMemo(() => metrics(props.model));
   const caps = createMemo(() => capabilities(props.model));
   const subRatings = createMemo(() => benchmarkRatings(props.model));
-  const providerMeta = () => props.store.catalog()?.providers.find((p) => p.id === props.model.providerID);
+  const providerMeta = () => props.store.catalog()?.providers?.find((p) => p.id === props.model.providerID);
   const managedProvider = createMemo(() =>
-    props.store.providersData()?.providers.find((p) => p.id === props.model.providerID) ?? null,
+    props.store.providersData()?.providers?.find((p) => p.id === props.model.providerID) ?? null,
   );
   const providerBridge = createMemo(() =>
-    props.store.bridgeHealth()?.bridges.find((b) => b.providerID === props.model.providerID) ?? null,
+    props.store.bridgeHealth()?.bridges?.find((b) => b.providerID === props.model.providerID) ?? null,
   );
   const providerHealth = createMemo(() => {
     const managed = managedProvider();
