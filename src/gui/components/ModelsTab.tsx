@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { Context, MountedSession, SessionScreen } from "@opencode/plugin/gui";
 import { DEFAULT_BENCHMARK, capabilities, collectUnmatchedGroups, groupModelsByCanonical, metrics, modelRef, toCSV } from "../../shared/explorer.js";
 import { StudioRpc } from "../../shared/rpc.js";
@@ -1044,7 +1044,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" data-num="true" aria-sort={ariaSortFor("input")} style={{ width: "74px" }}>
+                <th scope="col" data-num="true" aria-sort={ariaSortFor("input")} style={{ width: "64px" }}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1057,7 +1057,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" data-num="true" aria-sort={ariaSortFor("output")} style={{ width: "74px" }}>
+                <th scope="col" data-num="true" aria-sort={ariaSortFor("output")} style={{ width: "64px" }}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1070,7 +1070,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" data-num="true" aria-sort={ariaSortFor("context")} class="ms-col-hide-sm" style={{ width: "72px" }}>
+                <th scope="col" data-num="true" aria-sort={ariaSortFor("context")} class="ms-col-hide-sm" style={{ width: "64px" }}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1083,7 +1083,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" aria-sort={ariaSortFor("score")} class="ms-col-hide-sm" style={{ width: "110px" }}>
+                <th scope="col" aria-sort={ariaSortFor("score")} class="ms-col-hide-sm" style={{ width: "92px" }}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1096,7 +1096,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" style={{ width: "124px", "text-align": "right" }}>
+                <th scope="col" style={{ width: "112px", "text-align": "right" }}>
                   Actions
                 </th>
               </tr>
@@ -1395,6 +1395,14 @@ export function ModelsTab(props: {
       {/* Right Slide-over Model Inspector */}
       <Show when={selectedModel()}>
         {(model) => (
+          <ErrorBoundary fallback={(error) => (
+            <aside class="ms-drawer" aria-label="Model inspector error">
+              <div class="ms-drawer-head"><strong>Inspector failed to render</strong>
+                <button type="button" class="ms-btn ms-btn-ghost ms-btn-icon" aria-label="Close inspector" onClick={() => setSelectedRef(null)}>✕</button>
+              </div>
+              <div class="ms-drawer-body"><pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{error instanceof Error ? `${error.name}: ${error.message}` : String(error)}</pre></div>
+            </aside>
+          )}>
           <ModelInspector
             ctx={props.ctx}
             session={props.session}
@@ -1406,6 +1414,7 @@ export function ModelsTab(props: {
             onBeforeSelect={props.onBeforeSelect}
             onSelectFailed={props.onSelectFailed}
           />
+          </ErrorBoundary>
         )}
       </Show>
 

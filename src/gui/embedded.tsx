@@ -1,4 +1,4 @@
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { ErrorBoundary, For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import type { EnrichedModel } from "../shared/types.js";
 import { modelRef } from "../shared/explorer.js";
@@ -255,7 +255,13 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
   };
 
   return (
-    <div class="ms-root" style={{ height: "100vh", overflow: "hidden", display: "flex", "flex-direction": "column" }}>
+    <ErrorBoundary fallback={(error) => (
+      <div class="ms-root" style={{ padding: "20px", overflow: "auto" }}>
+        <h2>Model Studio failed to render</h2>
+        <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{error instanceof Error ? `${error.name}: ${error.message}` : String(error)}</pre>
+      </div>
+    )}>
+    <div class="ms-root" style={{ height: "100vh", width: "100%", "max-width": "100vw", "min-width": 0, overflow: "hidden", display: "flex", "flex-direction": "column" }}>
       <header class="ms-header">
         <div class="ms-header-left">
           <h1 class="ms-title">Model Studio <span style={{ "font-size": "11px", color: "var(--ms-muted)" }}>OpenCode</span></h1>
@@ -303,6 +309,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
         </div>
       </Show>
     </div>
+    </ErrorBoundary>
   );
 }
 

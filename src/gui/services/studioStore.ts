@@ -101,7 +101,7 @@ export interface StudioClientState {
   readonly filteredModels: () => EnrichedModel[];
   loadCatalog: (refresh?: boolean) => Promise<void>;
   loadAnalysis: (refresh?: boolean) => Promise<void>;
-  loadProviders: () => Promise<void>;
+  loadProviders: (refresh?: boolean) => Promise<void>;
   loadBridgeHealth: () => Promise<void>;
   loadVerifications: () => Promise<void>;
   loadStyleBank: () => Promise<void>;
@@ -528,10 +528,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
     }
   }
 
-  async function loadProviders() {
+  async function loadProviders(refresh = false) {
     setProvidersLoading(true);
     try {
-      const res = (await client.providersList({}, locationOpt)) as ProvidersListResponse;
+      const res = (await client.providersList(refresh ? { refresh: true } : {}, locationOpt)) as ProvidersListResponse;
       if (res?.providers) setProvidersData(res);
     } catch {
       // ignore
@@ -1050,6 +1050,10 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
         void loadSettings(true).then(() => {
           if (!localUpdate && JSON.stringify(settings().providerDiscoverOverrides) !== previousOverrides) {
             void loadCatalog(false, false, true);
+            // Discovery-mode labels live in providersList; without this the
+            // Providers tab keeps stale explicit/auto labels after an
+            // external override change (e.g. bulk-enable via RPC).
+            void loadProviders(true);
           }
         });
       }));
