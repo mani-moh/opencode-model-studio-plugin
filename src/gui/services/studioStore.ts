@@ -452,10 +452,15 @@ export function getStudioStore(session: StudioSessionTarget): StudioClientState 
       setCatalogStatus(
         `Updated ${new Date(updated.updatedAt).toLocaleTimeString()} · ${updated.models.length.toLocaleString()} models across ${updated.providers.length} providers`,
       );
-    } catch {
+    } catch (error) {
       if (!signal.aborted && seq === catalogSeq) {
+        console.warn("Model Studio catalog load failed", error);
         catalogLoadedAt = 0;
-        setCatalogStatus("Metadata request failed — catalog models remain selectable.");
+        // Keep the success status when models are already loaded; a failed
+        // background refresh shouldn't claim metadata is broken.
+        if (!catalog()?.models?.length) {
+          setCatalogStatus("Metadata request failed — catalog models remain selectable.");
+        }
       }
     } finally {
       if (seq === catalogSeq) setCatalogLoading(false);

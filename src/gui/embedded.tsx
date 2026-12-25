@@ -231,7 +231,19 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
       if (message.type === "studio-host-state" && message.model) setActiveModel(message.model);
       if (message.type === "studio-event") {
         const eventType = String(message.event?.type || "");
-        if (/catalog|provider|model|verification|settings/i.test(eventType)) refresh();
+        // Only catalog/provider changes justify a catalog reload, and even
+        // then passive (freshness-guarded), not a full metadata refresh:
+        // verification/settings events used to trigger loadCatalog(true),
+        // which re-fetches every provider, times out behind the initial
+        // load, and leaves a stale "Metadata request failed" status.
+        if (/catalog|provider/i.test(eventType)) {
+          void store.loadCatalog(false);
+          void store.loadProviders();
+        } else if (/verification/i.test(eventType)) {
+          void store.loadVerifications();
+        } else if (/settings/i.test(eventType)) {
+          void store.loadSettings();
+        }
       }
     });
     onCleanup(stop);
