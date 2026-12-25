@@ -46,7 +46,8 @@ export function ModelsTab(props: {
   readonly onBeforeSelect?: () => void;
   readonly onSelectFailed?: () => void;
 }) {
-  const [railOpen, setRailOpen] = createSignal(typeof window === "undefined" || !window.matchMedia?.("(max-width: 640px)").matches);
+  const [railOpen, setRailOpen] = createSignal(false);
+  let layoutEl: HTMLDivElement | undefined;
   const [selectedRef, setSelectedRef] = createSignal<string | null>(null);
   const [focusedIndex, setFocusedIndex] = createSignal(0);
   const [compareOpen, setCompareOpen] = createSignal(false);
@@ -64,6 +65,30 @@ export function ModelsTab(props: {
 
   let tableWrapEl: HTMLDivElement | undefined;
   let searchEl: HTMLInputElement | undefined;
+
+  // Measure the Studio pane, not the host window. A docked pane can be much
+  // narrower. Only change the rail on mode transitions, never on every resize.
+  onMount(() => {
+    if (!layoutEl || !tableWrapEl || typeof ResizeObserver === "undefined") return;
+    let docked: boolean | undefined;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === layoutEl && entry.contentRect.width > 0) {
+          // Match studio.css: 244px rail + 740px table + scrollbar allowance.
+          const next = entry.contentRect.width >= 1004;
+          if (next !== docked) {
+            docked = next;
+            setRailOpen(next);
+          }
+        } else if (entry.target === tableWrapEl && entry.contentRect.height > 0) {
+          setViewportHeight(entry.contentRect.height);
+        }
+      }
+    });
+    observer.observe(layoutEl);
+    observer.observe(tableWrapEl);
+    onCleanup(() => observer.disconnect());
+  });
 
   const filters = () => props.store.filters();
   const workload = () => props.store.workload();
@@ -463,10 +488,11 @@ export function ModelsTab(props: {
   // Coalesce scroll bursts to one DOM read/write per frame.
   let scrollRaf: number | undefined;
   function onScroll(e: Event & { readonly currentTarget: HTMLDivElement }) {
+    const target = e.currentTarget;
     const apply = () => {
       scrollRaf = undefined;
-      setScrollTop(e.currentTarget.scrollTop);
-      setViewportHeight(e.currentTarget.clientHeight || 560);
+      setScrollTop(target.scrollTop);
+      setViewportHeight(target.clientHeight || 560);
     };
     if (scrollRaf != null) return;
     if (typeof requestAnimationFrame === "function") scrollRaf = requestAnimationFrame(apply);
@@ -477,7 +503,7 @@ export function ModelsTab(props: {
   });
 
   return (
-    <div class="ms-models-layout" onKeyDown={handleTableKeyDown}>
+    <div ref={layoutEl} class="ms-models-layout" onKeyDown={handleTableKeyDown}>
       {/* Left Filter Rail */}
       <aside class="ms-filter-rail" data-collapsed={!railOpen()} aria-label="Model filters">
         <div class="ms-filter-group">
@@ -1034,10 +1060,18 @@ export function ModelsTab(props: {
           aria-labelledby="ms-models-caption"
           onScroll={onScroll}
         >
-          <table class="ms-table" aria-rowcount={displayModels().length}>
+          <table class="ms-table ms-model-table" aria-rowcount={displayModels().length}>
             <caption id="ms-models-caption" class="ms-sr-only">
               Models catalog with pricing, context limits, Artificial Analysis benchmarks, and Dubias verification
             </caption>
+            <colgroup>
+              <col />
+              <col class="ms-price-col" />
+              <col class="ms-price-col" />
+              <col class="ms-context-col" />
+              <col class="ms-intelligence-col" />
+              <col class="ms-actions-col" />
+            </colgroup>
             <thead>
               <tr>
                 <th scope="col" aria-sort={ariaSortFor("name")}>
@@ -1053,7 +1087,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" data-num="true" aria-sort={ariaSortFor("input")} style={{ width: "64px" }}>
+                <th scope="col" data-num="true" aria-sort={ariaSortFor("input")}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1066,7 +1100,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" data-num="true" aria-sort={ariaSortFor("output")} style={{ width: "64px" }}>
+                <th scope="col" data-num="true" aria-sort={ariaSortFor("output")}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1079,7 +1113,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" data-num="true" aria-sort={ariaSortFor("context")} class="ms-col-hide-sm" style={{ width: "64px" }}>
+                <th scope="col" data-num="true" aria-sort={ariaSortFor("context")}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1092,7 +1126,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" aria-sort={ariaSortFor("score")} class="ms-col-hide-sm" style={{ width: "92px" }}>
+                <th scope="col" aria-sort={ariaSortFor("score")}>
                   <button
                     type="button"
                     class="ms-sort-btn"
@@ -1105,7 +1139,7 @@ export function ModelsTab(props: {
                     </svg>
                   </button>
                 </th>
-                <th scope="col" style={{ width: "112px", "text-align": "right" }}>
+                <th scope="col" style={{ "text-align": "right" }}>
                   Actions
                 </th>
               </tr>
@@ -1197,6 +1231,14 @@ export function ModelsTab(props: {
                                   <VerificationBadge record={verification()} progress={checkProg()} compact />
                                 </ErrorBoundary>
                               </div>
+                              <Show when={quickTestResults()[rowRef]?.text}>
+                                {(text) => (
+                                  <div class="ms-quick-test-result" classList={{ "is-error": quickTestResults()[rowRef]?.status === "error" }}
+                                    title={text()} role={quickTestResults()[rowRef]?.status === "error" ? "alert" : "status"}>
+                                    {text()}
+                                  </div>
+                                )}
+                              </Show>
                               <div class="ms-model-line2">
                                 <span class="ms-model-slug" title={`${model.providerID}/${model.id}`}>
                                   {model.providerID}/{model.id}
@@ -1218,15 +1260,15 @@ export function ModelsTab(props: {
                         </td>
                         <td data-num="true">{formatPrice(model.price.input, model.price.currency)}</td>
                         <td data-num="true">{formatPrice(model.price.output, model.price.currency)}</td>
-                        <td data-num="true" class="ms-col-hide-sm" title={model.limit.context != null ? `${formatCount(model.limit.context)} tokens` : undefined}>
+                        <td data-num="true" title={model.limit.context != null ? `${formatCount(model.limit.context)} tokens` : undefined}>
                           {formatCompactContext(model.limit.context)}
                         </td>
-                        <td class="ms-col-hide-sm">
+                        <td>
                           <Show
                             when={model.analysis}
                             fallback={<span style={{ color: "var(--ms-faint)" }}>—</span>}
                           >
-                            <div style={{ display: "flex", "align-items": "center", gap: "5px", "flex-wrap": "wrap" }}>
+                            <div class="ms-score-line">
                               <Show when={filters().taskPreset && model.smartScore != null}>
                                 <span class="ms-badge ms-badge-info" title={`Smart Rank (${filters().taskPreset}): ${model.smartScore}/100`}>
                                   ⚡{model.smartScore}
@@ -1243,6 +1285,8 @@ export function ModelsTab(props: {
                               <span style={{ "font-weight": 600 }}>
                                 {aaScore == null ? "—" : formatCount(aaScore)}
                               </span>
+                            </div>
+                            <div class="ms-score-line">
                               <Show when={model.rank != null}>
                                 <span style={{ "font-size": "10.5px", color: "var(--ms-faint)" }}>
                                   #{model.rank}
@@ -1299,21 +1343,12 @@ export function ModelsTab(props: {
                               type="button"
                               class="ms-btn ms-btn-sm ms-btn-primary"
                               disabled={applyingRef() !== null}
+                              aria-label={applyingRef() === rowRef ? "Applying…" : undefined}
                               onClick={() => void useRowModel(model)}
                             >
-                              {applyingRef() === rowRef ? "Applying…" : "Use"}
+                              {applyingRef() === rowRef ? "…" : "Use"}
                             </button>
                           </div>
-                          <Show when={quickTestResults()[rowRef]}>
-                            {(result) => (
-                              <div
-                                class={result().status === "error" ? "ms-quick-test-result is-error" : "ms-quick-test-result"}
-                                role={result().status === "error" ? "alert" : "status"}
-                              >
-                                {result().text}
-                              </div>
-                            )}
-                          </Show>
                         </td>
                       </tr>
                       <Show when={isExpanded() && group()}>

@@ -70,7 +70,7 @@ function decodeCompactCatalog(payload: any): any {
 
 function bridge() {
   let next = 0;
-  const pending = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+  const pending = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; catalog?: string }>();
   const listeners = new Set<(message: Message) => void>();
 
   function post(payload: Message, attempt = 0): void {
@@ -102,8 +102,9 @@ function bridge() {
   function request(method: string, input: any = {}): Promise<any> {
     const id = `studio-${++next}`;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      post({ type: "studio-request", id, method, input });
+      const catalogChunks = method === "rpc" && input.method === "catalog";
+      pending.set(id, { resolve, reject, catalog: catalogChunks ? "" : undefined });
+      post({ type: "studio-request", id, method, input, catalogChunks });
       // Catalog/provider RPC can take well over 15s on a cold server cache
       // (thousands of models); a short timeout made the embed show 0 models.
       window.setTimeout(() => {
@@ -118,6 +119,24 @@ function bridge() {
   const onMessage = (event: Event) => {
     const message = (event as CustomEvent<Message>).detail;
     if (!message || typeof message !== "object") return;
+    if (message.type === "studio-catalog" && typeof message.id === "string") {
+      const item = pending.get(message.id);
+      if (!item || item.catalog === undefined) return;
+      if (message.offset !== item.catalog.length || typeof message.text !== "string" || item.catalog.length + message.text.length > 64 * 1024 * 1024) {
+        pending.delete(message.id);
+        item.reject(new Error("Incomplete catalog transfer."));
+        return;
+      }
+      item.catalog += message.text;
+      if (message.done) {
+        pending.delete(message.id);
+        try {
+          const body = JSON.parse(item.catalog);
+          item.resolve(body?.output ?? body);
+        } catch { item.reject(new Error("Invalid catalog JSON.")); }
+      }
+      return;
+    }
     if (message.type === "studio-response" && typeof message.id === "string") {
       const item = pending.get(message.id);
       if (!item) return;
@@ -165,7 +184,7 @@ function App(props: { readonly host: HostState; readonly io: ReturnType<typeof b
             get: (_target, method: string) => async (input: any = {}) => {
               const result = await io.request("rpc", {
                 method,
-                input: method === "catalog" ? { ...input, compact: true } : input,
+                input: method === "catalog" ? { ...input, compact: true, catalogOnly: !input.refresh } : input,
                 directory: host.directory,
                 server: host.serverId,
               });

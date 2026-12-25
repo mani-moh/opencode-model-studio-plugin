@@ -335,8 +335,24 @@ module.exports = plugin.defineWindow((ctx) => {
     };
   }
 
-  function postEmbed(embed: string, payload: AnyRecord): void {
-    try { Embeds?.PostMessage?.(embed, payload); } catch { /* embed may be closing */ }
+  function postEmbed(embed: string, payload: AnyRecord): boolean {
+    try { return Embeds?.PostMessage?.(embed, payload) !== false; } catch { return false; }
+  }
+
+  // Rune rejects individual posts above 1 MiB. Forward the original JSON text
+  // instead of walking thousands of model rows through the host VM twice.
+  function postCatalog(embed: string, id: string, json: string): void {
+    const size = 96 * 1024; // room for JSON escaping and the message envelope
+    let offset = 0;
+    while (offset < json.length) {
+      let end = Math.min(offset + size, json.length);
+      const last = json.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff && end < json.length) end--;
+      if (!postEmbed(embed, { type: "studio-catalog", id, offset, text: json.slice(offset, end), done: end === json.length })) {
+        throw new Error("Catalog transfer failed.");
+      }
+      offset = end;
+    }
   }
 
   async function handleEmbedRequest(embed: string, payload: AnyRecord): Promise<void> {
@@ -385,13 +401,19 @@ module.exports = plugin.defineWindow((ctx) => {
           });
         }
         if (!response?.ok) throw new Error(response?.error || response?.text || `Model Studio request '${input.method}' failed.`);
+        if (input.method === "catalog" && message.catalogChunks === true) {
+          const text = typeof response.text === "string" && response.text.length
+            ? response.text : JSON.stringify(response.json ?? response);
+          postCatalog(embed, requestID, text);
+          return;
+        }
         // HTTP RPC wraps the handler result in { output: ... }; the embed
         // expects the handler result itself (same unwrap as native rpc()).
         result = rpcOutput(response);
       } else {
         throw new Error(`Unknown Model Studio bridge request '${String(method)}'.`);
       }
-      postEmbed(embed, { type: "studio-response", id: requestID, result });
+      if (!postEmbed(embed, { type: "studio-response", id: requestID, result })) throw new Error("Response could not be delivered.");
     } catch (error) {
       postEmbed(embed, { type: "studio-response", id: requestID, error: errorText(error) });
     }

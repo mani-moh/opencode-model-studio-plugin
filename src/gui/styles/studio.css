@@ -381,6 +381,26 @@ dialog.ms-studio-dialog::backdrop {
   .ms-header-right { flex-wrap: wrap; min-width: 0; }
 }
 
+/* Keep the action group together. If it cannot fit beside all the tabs,
+   move the whole group down instead of squeezing Settings out of view. */
+@media (640px < width <= 1100px) {
+  .ms-root > .ms-header {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding: 2px 12px;
+  }
+  .ms-root > .ms-header .ms-header-left,
+  .ms-root > .ms-header .ms-header-right {
+    flex: none;
+    max-width: 100%;
+    gap: 6px;
+  }
+  .ms-root > .ms-header .ms-tab {
+    padding-inline: 6px;
+    gap: 4px;
+  }
+}
+
 .ms-body {
   position: relative;
   flex: 1;
@@ -583,6 +603,58 @@ dialog.ms-studio-dialog::backdrop {
   border-collapse: separate;
   border-spacing: 0;
   table-layout: fixed;
+}
+
+/* Keep all six columns in the same grid as the virtual spacer rows. The
+   un-sized model column takes the remaining width; only the wrapper scrolls. */
+.ms-results-col > .ms-table-wrap {
+  width: 100%;
+}
+
+.ms-models-layout .ms-model-table {
+  display: table;
+  width: 100%;
+  min-width: 740px;
+  table-layout: fixed;
+}
+
+.ms-price-col { width: 72px; }
+.ms-context-col { width: 76px; }
+.ms-intelligence-col { width: 112px; }
+.ms-actions-col { width: 180px; }
+
+.ms-model-table .ms-sort-btn {
+  padding-inline: 6px;
+}
+
+/* Two lines including badges must fit the 46px virtual row, even on touch. */
+.ms-model-table .ms-row td {
+  padding-block: 2px;
+  line-height: 16px;
+}
+
+.ms-score-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ms-score-line .ms-badge {
+  padding-inline: 3px;
+}
+
+.ms-model-table .ms-row-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.ms-model-table .ms-row-actions .ms-btn {
+  min-inline-size: 30px;
+  padding-inline: 6px;
+}
+
+.ms-model-table .ms-row-actions .ms-btn-primary {
+  min-inline-size: 42px;
 }
 
 .ms-table-providers {
@@ -800,13 +872,14 @@ th[aria-sort="descending"] .ms-sort-icon {
 }
 
 .ms-quick-test-result {
-  max-width: 240px;
-  margin-top: 3px;
-  margin-left: auto;
   color: var(--ms-muted);
-  font-size: 10px;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ms-quick-test-result + .ms-model-line2 {
+  display: none;
 }
 
 .ms-quick-test-result.is-error {
@@ -1127,6 +1200,11 @@ dialog.ms-studio-dialog summary:hover {
   .ms-col-hide-sm {
     display: none;
   }
+
+  .ms-model-table .ms-avatar,
+  .ms-model-table .ms-cap-dots {
+    display: none;
+  }
 }
 
 @container (width < 1260px) {
@@ -1141,18 +1219,26 @@ dialog.ms-studio-dialog summary:hover {
   }
 }
 
-@container (width < 880px) {
-  .ms-models-layout .ms-table {
-    min-width: 0;
-  }
+/* Match ModelsTab's dock threshold, including space for classic scrollbars. */
+@container (width < 1004px) {
   .ms-filter-rail {
     position: absolute;
     inset-block: 0;
     inset-inline-start: 0;
-    /* Rail starts below the toolbar so search + its toggle stay visible/clickable; phone media below raises this for the wrapped toolbar */
-    inset-block-start: 66px;
+    inset-block-start: 52px;
     z-index: 6;
     box-shadow: 12px 0 32px rgba(0, 0, 0, 0.42);
+  }
+  .ms-toolbar {
+    position: relative;
+    z-index: 7;
+  }
+}
+
+@container (width < 880px) {
+  .ms-filter-rail {
+    /* Rail starts below the toolbar so search + its toggle stay visible/clickable; phone media below raises this for the wrapped toolbar */
+    inset-block-start: 66px;
   }
 }
 
@@ -1184,6 +1270,12 @@ dialog.ms-studio-dialog summary:hover {
 /* Rail close button is needed only when the rail overlays the toolbar */
 .ms-filter-close {
   display: none;
+}
+
+@container (880px <= width < 1004px) {
+  .ms-filter-close {
+    display: inline-flex;
+  }
 }
 
 @container (width < 880px) {
@@ -1271,8 +1363,12 @@ dialog.ms-studio-dialog summary:hover {
 
   /* Keep model/provider columns available through the table's horizontal scroller. */
   .ms-models-layout .ms-table {
-    min-width: 0;
+    min-width: 660px;
   }
+
+  .ms-price-col { width: 66px; }
+  .ms-context-col { width: 72px; }
+  .ms-intelligence-col { width: 102px; }
 
   .ms-table-providers {
     min-width: 820px;
@@ -1363,6 +1459,12 @@ dialog.ms-studio-dialog summary:hover {
     min-inline-size: 44px;
   }
 
+  .ms-actions-col { width: 196px; }
+
+  .ms-model-table .ms-row-actions .ms-btn {
+    min-inline-size: 44px;
+  }
+
   .ms-input,
   .ms-select {
     min-block-size: 44px;
@@ -1404,7 +1506,6 @@ dialog.ms-studio-dialog summary:hover {
 .ms-header { overflow: hidden; max-width: 100%; }
 .ms-header-right { flex-shrink: 1; overflow: hidden; }
 .ms-body, .ms-tabpanel, .ms-models-layout, .ms-results-col { min-width: 0; max-width: 100%; }
-.ms-models-layout .ms-table { min-width: 0; width: 100%; }
 .ms-row td { padding: 4px 6px; }
 .ms-table th { padding: 7px 6px; }
 .ms-toolbar, .ms-status-strip { min-width: 0; max-width: 100%; overflow: hidden; }
@@ -1416,7 +1517,4 @@ dialog.ms-studio-dialog summary:hover {
   z-index: 60;
   width: min(380px, 92vw);
   max-width: 92vw;
-}
-@container (width < 900px) {
-  .ms-models-layout .ms-col-hide-sm { display: none; }
 }

@@ -50,13 +50,17 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
         Available: () => true,
         async CreateAsync(options) { posted.push({ kind: "created", options }); return "embed-1"; },
         Close() {},
-        PostMessage(id, payload) { posted.push({ kind: "message", id, payload }); },
+        PostMessage(id, payload) {
+          if (Buffer.byteLength(JSON.stringify(payload)) > 1024 * 1024 || (payload.id === 'reject' && payload.type === 'studio-catalog')) return false;
+          posted.push({ kind: "message", id, payload });
+          return true;
+        },
         Message: { Connect(listener) { messageListener = listener; return { Disconnect() {} }; } },
       };
       if (name === "Server") return {
         RpcAsync: async (_id, method, input, options) => {
           rpcCalls.push({ method, input, options });
-          if (method === "catalog") return { ok: true, text: input.invalid ? "not-json" : JSON.stringify({ output: { models: [] } }) };
+          if (method === "catalog") return { ok: true, text: input.invalid ? "not-json" : JSON.stringify({ output: { models: input.large ? ['😀\\"'.repeat(250000)] : [] } }) };
           return { ok: true, json: { ok: true, method } };
         },
         OnEvent: () => ({ Connect(listener) { serverEventListener = listener; } }),
@@ -102,6 +106,21 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   }
 
   assert.equal(typeof serverEventListener, "function");
+  for (const id of ['big', 'reject']) {
+    await messageListener('embed-1', { type: 'studio-request', id, method: 'rpc', catalogChunks: true, input: { method: 'catalog', input: { large: true } } });
+    await new Promise(resolve => setImmediate(resolve));
+    const frames = posted.filter(m => m.payload?.id === id).map(m => m.payload);
+    if (id === 'reject') { assert.match(frames[0].error, /transfer failed/); continue; }
+    assert.ok(frames.length > 1);
+    let json = '';
+    for (const frame of frames) {
+      assert.equal(frame.offset, json.length);
+      assert.ok(frame.text.isWellFormed());
+      json += frame.text;
+    }
+    assert.ok(frames.at(-1).done);
+    assert.deepEqual(JSON.parse(json).output.models, ['😀\\"'.repeat(250000)]);
+  }
   serverEventListener({ type: "providersUpdated", data: { providerID: "p" } });
   assert.equal(posted.at(-1).payload.type, "studio-event");
 });
