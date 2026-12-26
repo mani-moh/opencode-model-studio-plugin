@@ -1,3 +1,35 @@
+export function overrideLimits(base, provider, specific, tier) {
+    const requested = { ...base, ...provider, ...specific };
+    // A manual window is not evidence of the upstream model's native capacity.
+    // Preserve the tier's reply headroom and never fill unknown output limits.
+    const context = tier ? Math.min(requested.context ?? tier, tier) : requested.context;
+    const input = requested.input;
+    const output = requested.output;
+    return {
+        ...(context ? { context } : {}),
+        ...(input ? { input: Math.min(input, context ?? input, tier && base.input ? base.input : input) } : {}),
+        ...(output ? { output: Math.min(output, context ?? output) } : {}),
+    };
+}
+export function applyCatalogLimits(model, overrides = {}, tier) {
+    const provider = overrides[JSON.stringify([model.providerID])];
+    const specific = overrides[JSON.stringify([model.providerID, model.id])];
+    if (!provider && !specific)
+        return model;
+    const limits = overrideLimits(readLimits(model.limit), provider, specific, tier);
+    return {
+        ...model,
+        limit: {
+            ...model.limit,
+            context: limits.context ?? null,
+            input: limits.input ?? null,
+            output: limits.output ?? null,
+            ...(specific?.context !== undefined ? { contextSource: "Model override" } : provider?.context !== undefined ? { contextSource: "Provider override" } : {}),
+            ...(specific?.output !== undefined ? { outputSource: "Model override" } : provider?.output !== undefined ? { outputSource: "Provider override" } : {}),
+            ...(specific?.input !== undefined ? { inputSource: "Model override" } : provider?.input !== undefined ? { inputSource: "Provider override" } : {}),
+        },
+    };
+}
 function positive(...values) {
     for (const value of values) {
         const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;

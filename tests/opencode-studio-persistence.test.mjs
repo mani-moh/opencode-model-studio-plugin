@@ -74,7 +74,8 @@ test('quick tests persist only terminal summary fields, replace per exact model 
   backend.set = set;
   const latest = await store.saveQuickTest(failure);
   const records = await reopen().listQuickTests();
-  assert.deepEqual(records[key], { ...failure, checkedAt: latest.checkedAt });
+  assert.deepEqual(records[key], { ...failure, checkedAt: latest.checkedAt,
+    failures: [{ checkedAt: latest.checkedAt, httpStatus: 504, timeout: true }] });
   assert.equal(records[ref('two', target.modelID)].status, 'success');
   for (const patch of [{ status: 'running' }, { completionTokens: -1 }, { tokensPerSecond: Infinity }, { httpStatus: 999 }, { timeout: 'true' }]) {
     await assert.rejects(store.saveQuickTest({ ...success, ...patch }), invalid);
@@ -97,6 +98,30 @@ test('quick tests sanitize stored records and retain only the latest 500', async
   assert.ok(!JSON.stringify(records).includes('private'));
 });
 
+test('a model retains five safe failures across successes, restarts and concurrent writes', async () => {
+  const { store, data, reopen } = fixture();
+  const failure = { ...target, status: 'error', httpStatus: 400,
+    diagnostic: { hint: 'responses_api_required', tag: 'AIError', reason: 'InvalidRequest', causeStatus: 422, elapsedMs: 75 } };
+  await Promise.all(Array.from({ length: 7 }, (_, i) => store.saveQuickTest({ ...failure,
+    diagnostic: { ...failure.diagnostic, elapsedMs: i, body: 'secret' }, failures: [{ detail: 'secret' }] })));
+  await store.saveQuickTest({ ...target, status: 'success' });
+  await store.saveQuickTest({ ...target, providerID: 'other', status: 'success' });
+  const saved = await reopen().listQuickTests();
+  assert.equal(saved[key].status, 'success');
+  assert.deepEqual(saved[key].failures.map(f => f.elapsedMs), [6,5,4,3,2]);
+  assert.equal(saved[key].failures[0].hint, 'responses_api_required');
+  assert.equal(saved[key].failures[0].causeStatus, 422);
+  assert.equal(saved[key].failures[0].httpStatus, 400);
+  assert.ok(saved[key].failures[0].checkedAt > 0);
+  assert.equal(saved[ref('other', target.modelID)].failures, undefined);
+  assert.ok(!JSON.stringify(data).includes('secret'));
+  for (const patch of [{hint:'secret'}, {tag:'secret'}, {elapsedMs:-5}, {reason:'constructor'}, {causeStatus:998}]) {
+    await assert.rejects(store.saveQuickTest({ ...failure, diagnostic: { ...failure.diagnostic, ...patch } }), invalid);
+  }
+  data[quickKey][key].failures.unshift({ checkedAt: 10, hint:'secret', body:'private' });
+  assert.ok(!JSON.stringify(await reopen().listQuickTests()).includes('secret'));
+});
+
 test('Hermes RPC round trips visibility and quick tests without accepting wholesale or raw fields', async () => {
   let state = {};
   async function call(method, input) {
@@ -108,6 +133,10 @@ test('Hermes RPC round trips visibility and quick tests without accepting wholes
   await call('settingsUpdate', { providerVisibility: { providerID: 'two', hidden: true } });
   const { record } = await call('quickTestSave', { ...target, status: 'success' });
   assert.deepEqual(await call('quickTestList', {}), { records: { [key]: record } });
+  const diagnostic = { hint:'empty_output', elapsedMs:100 };
+  await call('quickTestSave', { ...target, status:'error', diagnostic });
+  assert.equal((await call('quickTestList', {})).records[key].failures[0].hint, 'empty_output');
+  await assert.rejects(call('quickTestSave', { ...target, status:'error', diagnostic:{...diagnostic, detail:'secret'} }), invalid);
   const settings = await call('settingsGet', {});
   assert.deepEqual(settings.hiddenProviderIDs, ['two']);
   assert.deepEqual(settings.hiddenModelRefs, [key]);

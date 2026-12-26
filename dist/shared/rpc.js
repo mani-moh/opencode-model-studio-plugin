@@ -17,6 +17,47 @@ function define(definition) {
   return definition;
 }
 
+// src/shared/quick-test.ts
+var ERROR_LABELS = [
+  "Error",
+  "TypeError",
+  "AbortError",
+  "TimeoutError",
+  "ClientError",
+  "AIError",
+  "ModelNotFoundError",
+  "ProviderNotFoundError",
+  "UnsupportedModelError",
+  "Generate.ModelNotFoundError",
+  "Generate.ProviderNotFoundError",
+  "Generate.UnsupportedModelError",
+  "InvalidRequest",
+  "Transport",
+  "provider"
+];
+var explanations = {
+  responses_api_required: ["Endpoint mismatch", "The provider rejected the chat format and indicated the Responses API.", "Select Responses API in this model\u2019s endpoint settings, then test again."],
+  reasoning_unsupported: ["Reasoning setting rejected", "The provider does not accept the requested reasoning mode.", "Choose a supported effort or restore the provider default."],
+  instructions_required: ["System instructions required", "The route requires instructions and the test could not complete.", "Check whether this route supports system instructions."],
+  stream_required: ["Streaming required", "The provider requires a streamed response.", "Check the route\u2019s streaming support. A normal chat may still work."],
+  tools_required: ["Tools required", "This model requires tools and the test sends a text-only request.", "Try a tool-enabled chat or use a model that accepts plain text."],
+  billing_required: ["Billing or quota limit", "The provider reported a credit, payment or usage limit.", "Check the account\u2019s remaining credits and quota reset time before retrying."],
+  rate_limited: ["Rate limit reached", "The provider limited the request rate or token throughput.", "Wait for the limit to reset or reduce concurrent requests."],
+  timeout: ["Request timed out", "The test timed out or was cancelled before a reply arrived.", "Check the connection and provider load before retrying."],
+  auth_failed: ["Authentication failed", "Provider authentication failed. Check its local credentials.", "Verify the active connection for this provider or sign in again."],
+  forbidden: ["Access denied", "The provider or gateway refused access to this route.", "Check model access, account permissions and regional or network restrictions."],
+  not_found: ["Model or endpoint not found", "The requested model or API route could not be found.", "Refresh this provider and verify the exact model ID and endpoint format."],
+  server_error: ["Service unavailable", "A server or gateway could not complete the request.", "Check the provider\u2019s service status and the gateway connection. Retry later."],
+  unsupported_parameter: ["Parameter rejected", "The provider rejected an option sent with the request.", "Check the model\u2019s supported parameters and endpoint format."],
+  output_limit_unsupported: ["Output limit unsupported", "This route cannot enforce the test\u2019s output limit. No request was sent.", "Use a route that supports an output limit."],
+  empty_output: ["Empty response", "The test returned no visible text.", "Check whether the model supports text replies or needs a larger reasoning budget."],
+  transport: ["Connection interrupted", "Studio did not receive a complete result from the generation service.", "Check the connection to the server and its provider gateway."],
+  bad_request: ["Request rejected", "The service did not accept the request format.", "Verify the endpoint format and model options before retrying."],
+  unsupported_model: ["Generation unavailable", "The selected route does not support this generation request.", "Check that this host and model support text generation."],
+  unknown: ["Quick test failed", "No more specific cause was recorded for this test.", "Check the provider connection and model settings. A new test may provide more details."]
+};
+var ERROR_HINTS = Object.keys(explanations);
+
 // src/shared/rpc.ts
 var rpc = {
   id: "local-model-info",
@@ -103,7 +144,7 @@ var StudioRpc = rpc_exports.define({
         properties: {
           providerID: { type: "string", minLength: 1, maxLength: 128 },
           modelID: { type: "string", minLength: 1, maxLength: 1024 },
-          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages"] }
+          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"] }
         },
         required: ["providerID", "modelID", "mode"],
         additionalProperties: false
@@ -395,7 +436,20 @@ var StudioRpc = rpc_exports.define({
           tokensPerSecond: { type: "number" },
           estimated: { type: "boolean" },
           httpStatus: { type: "number" },
-          timeout: { type: "boolean" }
+          timeout: { type: "boolean" },
+          diagnostic: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              hint: { type: "string", enum: ERROR_HINTS },
+              tag: { type: "string", enum: ERROR_LABELS },
+              name: { type: "string", enum: ERROR_LABELS },
+              reason: { type: "string", enum: ERROR_LABELS },
+              causeName: { type: "string", enum: ERROR_LABELS },
+              causeStatus: { type: "integer", minimum: 100, maximum: 599 },
+              elapsedMs: { type: "integer", minimum: 0, maximum: 864e5 }
+            }
+          }
         },
         required: ["providerID", "modelID", "status"],
         additionalProperties: false
@@ -415,6 +469,24 @@ var StudioRpc = rpc_exports.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          limitOverride: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              limits: {
+                type: "object",
+                properties: {
+                  context: { type: "integer", minimum: 1, maximum: 1e8 },
+                  input: { type: "integer", minimum: 1, maximum: 1e8 },
+                  output: { type: "integer", minimum: 1, maximum: 1e8 }
+                },
+                additionalProperties: false
+              }
+            },
+            required: ["providerID", "limits"],
+            additionalProperties: false
+          },
           providerVisibility: {
             type: "object",
             properties: {

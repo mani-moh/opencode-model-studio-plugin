@@ -50,7 +50,7 @@ export interface HostContextLike {
         };
     };
 }
-export declare function createProviderService(host: HostContextLike, options: PluginOptionsSnapshot, store: StudioStore, emitEvent?: (name: "catalogUpdated" | "providersUpdated", data: Record<string, unknown>) => void): {
+export declare function createProviderService(host: HostContextLike, options: PluginOptionsSnapshot, store: StudioStore, emitEvent?: (name: "catalogUpdated" | "providersUpdated", data: Record<string, unknown>) => void, cliHookAvailable?: boolean): {
     transformProviders: (editor: any) => void;
     transformIntegrations: (editor: any) => void;
     transformModels: (editor: any) => void;
@@ -131,6 +131,7 @@ export declare function createProviderService(host: HostContextLike, options: Pl
         readonly universalReasoningEfforts: boolean;
         readonly displayStyle: "slug" | "name";
         readonly providerDiscoverOverrides: Record<string, boolean>;
+        readonly limitOverrides?: Record<string, import("../shared/types.js").TokenLimits>;
     }) => void;
     setModelEndpoint: (input: {
         providerID: string;

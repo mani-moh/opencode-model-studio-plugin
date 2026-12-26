@@ -201,7 +201,7 @@ export declare const StudioRpc: {
                     };
                     readonly mode: {
                         readonly type: "string";
-                        readonly enum: readonly ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages"];
+                        readonly enum: readonly ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"];
                     };
                 };
                 readonly required: readonly ["providerID", "modelID", "mode"];
@@ -777,6 +777,42 @@ export declare const StudioRpc: {
                     readonly timeout: {
                         readonly type: "boolean";
                     };
+                    readonly diagnostic: {
+                        readonly type: "object";
+                        readonly additionalProperties: false;
+                        readonly properties: {
+                            readonly hint: {
+                                readonly type: "string";
+                                readonly enum: string[];
+                            };
+                            readonly tag: {
+                                readonly type: "string";
+                                readonly enum: string[];
+                            };
+                            readonly name: {
+                                readonly type: "string";
+                                readonly enum: string[];
+                            };
+                            readonly reason: {
+                                readonly type: "string";
+                                readonly enum: string[];
+                            };
+                            readonly causeName: {
+                                readonly type: "string";
+                                readonly enum: string[];
+                            };
+                            readonly causeStatus: {
+                                readonly type: "integer";
+                                readonly minimum: 100;
+                                readonly maximum: 599;
+                            };
+                            readonly elapsedMs: {
+                                readonly type: "integer";
+                                readonly minimum: 0;
+                                readonly maximum: 86400000;
+                            };
+                        };
+                    };
                 };
                 readonly required: readonly ["providerID", "modelID", "status"];
                 readonly additionalProperties: false;
@@ -815,6 +851,44 @@ export declare const StudioRpc: {
                     };
                     readonly providerDiscoverOverrides: {
                         readonly type: "object";
+                    };
+                    readonly limitOverride: {
+                        readonly type: "object";
+                        readonly properties: {
+                            readonly providerID: {
+                                readonly type: "string";
+                                readonly minLength: 1;
+                                readonly maxLength: 128;
+                            };
+                            readonly modelID: {
+                                readonly type: "string";
+                                readonly minLength: 1;
+                                readonly maxLength: 1024;
+                            };
+                            readonly limits: {
+                                readonly type: "object";
+                                readonly properties: {
+                                    readonly context: {
+                                        readonly type: "integer";
+                                        readonly minimum: 1;
+                                        readonly maximum: 100000000;
+                                    };
+                                    readonly input: {
+                                        readonly type: "integer";
+                                        readonly minimum: 1;
+                                        readonly maximum: 100000000;
+                                    };
+                                    readonly output: {
+                                        readonly type: "integer";
+                                        readonly minimum: 1;
+                                        readonly maximum: 100000000;
+                                    };
+                                };
+                                readonly additionalProperties: false;
+                            };
+                        };
+                        readonly required: readonly ["providerID", "limits"];
+                        readonly additionalProperties: false;
                     };
                     readonly providerVisibility: {
                         readonly type: "object";

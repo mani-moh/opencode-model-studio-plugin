@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { createAnalysis } from "../server/artificial-analysis.js";
 import { discoverAndEnrich, fetchEndpointModelsAndMeta, applyUniversalVariants } from "../server/discovery.js";
 import { normalizeModel, sanitize } from "../server/metadata.js";
+import { applyCatalogLimits, readLimits, tierBudget } from "../server/model-limits.js";
 import { checkBaseURL, safeMessage, validateProviderId } from "../server/secure.js";
 import { StudioStore, parseOptions } from "../server/storage.js";
-import { readLimits } from "../server/model-limits.js";
-import { detectEndpoint, packageProtocol } from "../shared/endpoints.js";
+import { detectEndpoint, isCliEndpointMode, packageProtocol } from "../shared/endpoints.js";
 import { StudioRpc } from "../shared/rpc.js";
 const record = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value));
 const protocol = (value) => value === "responses" || value === "chat-completions" || value === "anthropic-messages" ? value : undefined;
@@ -50,7 +50,8 @@ export function validateStudioInput(value, schema) {
         invalid();
 }
 export function resolveEndpoint(input, preferences = {}) {
-    const mode = preferences[JSON.stringify([input.providerID, input.modelID])] ?? "auto";
+    const preference = preferences[JSON.stringify([input.providerID, input.modelID])];
+    const mode = isCliEndpointMode(preference) ? "auto" : preference ?? "auto";
     const provider = protocol(input.providerProtocol) ?? packageProtocol(input.providerPackage);
     const providerExplicit = input.providerExplicit === true;
     const configured = protocol(input.configuredProtocol) ?? packageProtocol(input.configuredPackage);
@@ -111,6 +112,10 @@ export async function runStudioCore(job) {
             result = await store.updateSettings(input);
             break;
         case "modelEndpointSet": {
+            if (isCliEndpointMode(input.mode)) {
+                result = { ok: false, message: "Codex CLI and Claude Code routes are available on OpenCode hosts only." };
+                break;
+            }
             if (validateProviderId(input.providerID.replace(/^custom:/, "")) || /[\x00-\x1f]/.test(input.modelID))
                 invalid();
             await store.setModelEndpoint(JSON.stringify([input.providerID, input.modelID]), input.mode);
@@ -175,10 +180,12 @@ export async function runStudioCore(job) {
                         applyUniversalVariants(draft, provider.package);
                     const metadata = model.metadata ?? model.remote;
                     const row = normalizeModel(draft, provider, metadata, secrets, { configured: model.configuredLimits ? readLimits(model.configuredLimits) : undefined });
-                    return { ...row,
+                    const limited = applyCatalogLimits(row, settings.limitOverrides ?? {}, tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL));
+                    return { ...limited,
                         ...(model.missingFromProvider === true ? { missingFromProvider: true } : {}),
                         price: { ...row.price, source: row.price.source.replace("OpenCode", "Hermes") },
-                        limit: { ...row.limit, contextSource: row.limit.contextSource.replace("OpenCode", "Hermes"), outputSource: row.limit.outputSource.replace("OpenCode", "Hermes") },
+                        limit: { ...limited.limit, contextSource: limited.limit.contextSource.replace("OpenCode", "Hermes"),
+                            inputSource: limited.limit.inputSource?.replace("OpenCode", "Hermes"), outputSource: limited.limit.outputSource.replace("OpenCode", "Hermes") },
                     };
                 }),
                 providers: [...providers.values()].map(provider => ({ id: provider.id, name: provider.name ?? provider.id,

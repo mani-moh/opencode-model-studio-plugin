@@ -1,7 +1,22 @@
 export const CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 export const RESPONSES_PACKAGE = `${CHAT_PACKAGE}/responses`;
+export const CODEX_CLI_PACKAGE = "aisdk:@hermes-model-studio/codex-cli";
+export const CLAUDE_CLI_PACKAGE = "aisdk:@hermes-model-studio/claude-cli";
 export function isEndpointMode(value) {
-    return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages";
+    return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages" || value === "codex-cli" || value === "claude-cli";
+}
+export function isCliEndpointMode(value) {
+    return value === "codex-cli" || value === "claude-cli";
+}
+export function cliEndpointPackage(mode) {
+    return mode === "codex-cli" ? CODEX_CLI_PACKAGE : CLAUDE_CLI_PACKAGE;
+}
+export function packageCliMode(pkg) {
+    if (pkg === CODEX_CLI_PACKAGE)
+        return "codex-cli";
+    if (pkg === CLAUDE_CLI_PACKAGE)
+        return "claude-cli";
+    return undefined;
 }
 export function packageProtocol(pkg) {
     if (pkg === RESPONSES_PACKAGE)

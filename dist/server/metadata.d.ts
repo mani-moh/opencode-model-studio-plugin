@@ -6,6 +6,7 @@ export declare function sanitize<T>(value: T, secrets?: readonly string[], depth
     nodes: number;
 }): T;
 export interface RawModelLike {
+    readonly type?: string;
     readonly modelID?: string;
     readonly id: string;
     readonly providerID: string;

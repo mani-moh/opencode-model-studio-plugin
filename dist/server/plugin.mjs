@@ -17,6 +17,68 @@ function define(definition) {
   return definition;
 }
 
+// dist/shared/quick-test.js
+var ERROR_LABELS = [
+  "Error",
+  "TypeError",
+  "AbortError",
+  "TimeoutError",
+  "ClientError",
+  "AIError",
+  "ModelNotFoundError",
+  "ProviderNotFoundError",
+  "UnsupportedModelError",
+  "Generate.ModelNotFoundError",
+  "Generate.ProviderNotFoundError",
+  "Generate.UnsupportedModelError",
+  "InvalidRequest",
+  "Transport",
+  "provider"
+];
+var explanations = {
+  responses_api_required: ["Endpoint mismatch", "The provider rejected the chat format and indicated the Responses API.", "Select Responses API in this model\u2019s endpoint settings, then test again."],
+  reasoning_unsupported: ["Reasoning setting rejected", "The provider does not accept the requested reasoning mode.", "Choose a supported effort or restore the provider default."],
+  instructions_required: ["System instructions required", "The route requires instructions and the test could not complete.", "Check whether this route supports system instructions."],
+  stream_required: ["Streaming required", "The provider requires a streamed response.", "Check the route\u2019s streaming support. A normal chat may still work."],
+  tools_required: ["Tools required", "This model requires tools and the test sends a text-only request.", "Try a tool-enabled chat or use a model that accepts plain text."],
+  billing_required: ["Billing or quota limit", "The provider reported a credit, payment or usage limit.", "Check the account\u2019s remaining credits and quota reset time before retrying."],
+  rate_limited: ["Rate limit reached", "The provider limited the request rate or token throughput.", "Wait for the limit to reset or reduce concurrent requests."],
+  timeout: ["Request timed out", "The test timed out or was cancelled before a reply arrived.", "Check the connection and provider load before retrying."],
+  auth_failed: ["Authentication failed", "Provider authentication failed. Check its local credentials.", "Verify the active connection for this provider or sign in again."],
+  forbidden: ["Access denied", "The provider or gateway refused access to this route.", "Check model access, account permissions and regional or network restrictions."],
+  not_found: ["Model or endpoint not found", "The requested model or API route could not be found.", "Refresh this provider and verify the exact model ID and endpoint format."],
+  server_error: ["Service unavailable", "A server or gateway could not complete the request.", "Check the provider\u2019s service status and the gateway connection. Retry later."],
+  unsupported_parameter: ["Parameter rejected", "The provider rejected an option sent with the request.", "Check the model\u2019s supported parameters and endpoint format."],
+  output_limit_unsupported: ["Output limit unsupported", "This route cannot enforce the test\u2019s output limit. No request was sent.", "Use a route that supports an output limit."],
+  empty_output: ["Empty response", "The test returned no visible text.", "Check whether the model supports text replies or needs a larger reasoning budget."],
+  transport: ["Connection interrupted", "Studio did not receive a complete result from the generation service.", "Check the connection to the server and its provider gateway."],
+  bad_request: ["Request rejected", "The service did not accept the request format.", "Verify the endpoint format and model options before retrying."],
+  unsupported_model: ["Generation unavailable", "The selected route does not support this generation request.", "Check that this host and model support text generation."],
+  unknown: ["Quick test failed", "No more specific cause was recorded for this test.", "Check the provider connection and model settings. A new test may provide more details."]
+};
+var ERROR_HINTS = Object.keys(explanations);
+var FAILURE_LIMIT = 5;
+var validStatus = (value) => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
+function projectDiagnostic(raw) {
+  const labels = {};
+  for (const key of ["tag", "name", "reason", "causeName"]) {
+    const value = raw[key];
+    if (typeof value === "string" && ERROR_LABELS.includes(value))
+      labels[key] = value;
+  }
+  const { hint, elapsedMs, causeStatus } = raw;
+  return {
+    ...labels,
+    ...typeof hint === "string" && ERROR_HINTS.includes(hint) && { hint },
+    ...typeof elapsedMs === "number" && Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 && elapsedMs <= 864e5 && { elapsedMs },
+    ...validStatus(causeStatus) && { causeStatus }
+  };
+}
+function failureOf(record3, diagnostic = {}) {
+  const { checkedAt, httpStatus: httpStatus2, timeout } = record3;
+  return { ...diagnostic, checkedAt, ...validStatus(httpStatus2) && { httpStatus: httpStatus2 }, ...timeout === true && { timeout } };
+}
+
 // dist/shared/rpc.js
 var rpc = {
   id: "local-model-info",
@@ -103,7 +165,7 @@ var StudioRpc = rpc_exports.define({
         properties: {
           providerID: { type: "string", minLength: 1, maxLength: 128 },
           modelID: { type: "string", minLength: 1, maxLength: 1024 },
-          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages"] }
+          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"] }
         },
         required: ["providerID", "modelID", "mode"],
         additionalProperties: false
@@ -395,7 +457,20 @@ var StudioRpc = rpc_exports.define({
           tokensPerSecond: { type: "number" },
           estimated: { type: "boolean" },
           httpStatus: { type: "number" },
-          timeout: { type: "boolean" }
+          timeout: { type: "boolean" },
+          diagnostic: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              hint: { type: "string", enum: ERROR_HINTS },
+              tag: { type: "string", enum: ERROR_LABELS },
+              name: { type: "string", enum: ERROR_LABELS },
+              reason: { type: "string", enum: ERROR_LABELS },
+              causeName: { type: "string", enum: ERROR_LABELS },
+              causeStatus: { type: "integer", minimum: 100, maximum: 599 },
+              elapsedMs: { type: "integer", minimum: 0, maximum: 864e5 }
+            }
+          }
         },
         required: ["providerID", "modelID", "status"],
         additionalProperties: false
@@ -415,6 +490,24 @@ var StudioRpc = rpc_exports.define({
           defaultProviderScope: { type: "string", enum: ["global", "project"] },
           displayStyle: { type: "string", enum: ["slug", "name"] },
           providerDiscoverOverrides: { type: "object" },
+          limitOverride: {
+            type: "object",
+            properties: {
+              providerID: { type: "string", minLength: 1, maxLength: 128 },
+              modelID: { type: "string", minLength: 1, maxLength: 1024 },
+              limits: {
+                type: "object",
+                properties: {
+                  context: { type: "integer", minimum: 1, maximum: 1e8 },
+                  input: { type: "integer", minimum: 1, maximum: 1e8 },
+                  output: { type: "integer", minimum: 1, maximum: 1e8 }
+                },
+                additionalProperties: false
+              }
+            },
+            required: ["providerID", "limits"],
+            additionalProperties: false
+          },
           providerVisibility: {
             type: "object",
             properties: {
@@ -609,6 +702,36 @@ function classifyVerificationMismatch(model, topMatch, decision) {
 import { createHash as createHash2 } from "node:crypto";
 
 // dist/server/model-limits.js
+function overrideLimits(base, provider, specific, tier) {
+  const requested = { ...base, ...provider, ...specific };
+  const context = tier ? Math.min(requested.context ?? tier, tier) : requested.context;
+  const input = requested.input;
+  const output = requested.output;
+  return {
+    ...context ? { context } : {},
+    ...input ? { input: Math.min(input, context ?? input, tier && base.input ? base.input : input) } : {},
+    ...output ? { output: Math.min(output, context ?? output) } : {}
+  };
+}
+function applyCatalogLimits(model, overrides = {}, tier) {
+  const provider = overrides[JSON.stringify([model.providerID])];
+  const specific = overrides[JSON.stringify([model.providerID, model.id])];
+  if (!provider && !specific)
+    return model;
+  const limits = overrideLimits(readLimits(model.limit), provider, specific, tier);
+  return {
+    ...model,
+    limit: {
+      ...model.limit,
+      context: limits.context ?? null,
+      input: limits.input ?? null,
+      output: limits.output ?? null,
+      ...specific?.context !== void 0 ? { contextSource: "Model override" } : provider?.context !== void 0 ? { contextSource: "Provider override" } : {},
+      ...specific?.output !== void 0 ? { outputSource: "Model override" } : provider?.output !== void 0 ? { outputSource: "Provider override" } : {},
+      ...specific?.input !== void 0 ? { inputSource: "Model override" } : provider?.input !== void 0 ? { inputSource: "Provider override" } : {}
+    }
+  };
+}
 function positive(...values) {
   for (const value of values) {
     const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
@@ -872,6 +995,7 @@ function normalizeModel(model, provider, remote, secrets = [], options = {}) {
   const catalog = readLimits({ limit: model.limit });
   const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);
   const context = options.configured?.context ?? api.context ?? catalog.context;
+  const inputLimit = options.configured?.input ?? api.input ?? catalog.input;
   const effectiveContext = tier ? Math.min(tier, context ?? tier, catalog.context ?? tier) : context;
   const outputLimit = options.configured?.output ?? api.output ?? catalog.output;
   const catalogSource = "OpenCode catalog/config (may include defaults)";
@@ -888,8 +1012,10 @@ function normalizeModel(model, provider, remote, secrets = [], options = {}) {
     price: { input, output, currency, source, unit: "per 1M tokens" },
     limit: {
       context: effectiveContext ?? null,
+      input: inputLimit ? Math.min(inputLimit, effectiveContext ?? inputLimit) : null,
       output: outputLimit ? Math.min(outputLimit, effectiveContext ?? outputLimit) : null,
       contextSource: tier && effectiveContext === tier ? "LiteRouter context tier" : options.configured?.context || !api.context ? catalogSource : "Provider API",
+      inputSource: options.configured?.input ? "OpenCode catalog/config" : !api.input ? catalogSource : "Provider API",
       outputSource: options.configured?.output || !api.output ? catalogSource : "Provider API"
     },
     variants: variantIds.map(clean),
@@ -941,6 +1067,10 @@ function compactCatalogModels(rows) {
   if (rows.some((row) => row.missingFromProvider))
     columns.missingFromProvider = rows.map((row) => !!row.missingFromProvider);
   let hasMetadata = false;
+  if (rows.some((row) => row.limit.input != null)) {
+    columns.limitInput = rows.map((row) => row.limit.input ?? null);
+    columns.inputSource = rows.map((row) => intern(limitSources, limitSourceIndex, row.limit.inputSource ?? row.limit.contextSource));
+  }
   const metadata = [];
   for (const row of rows) {
     columns.provider.push(intern(providers, providerIndex, row.providerID));
@@ -1224,8 +1354,8 @@ function createAnalysis(ctx) {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       tier = body.tier;
       version = body.intelligence_index_version;
-      for (const record2 of normalizeAA(body)) {
-        models.push(sanitize(record2, [key]));
+      for (const record3 of normalizeAA(body)) {
+        models.push(sanitize(record3, [key]));
       }
       if (body.pagination?.has_more !== true) {
         complete = true;
@@ -1259,6 +1389,433 @@ function createAnalysis(ctx) {
   };
 }
 
+// dist/server/cli-provider.js
+import { spawn } from "node:child_process";
+import { accessSync, constants, statSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+var MAX_INPUT = 8 * 1024 * 1024;
+var MAX_OUTPUT = 16 * 1024 * 1024;
+var DEFAULT_TIMEOUT = 12e4;
+var label = (mode) => mode === "codex-cli" ? "Codex" : "Claude Code";
+var record2 = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+var tokens = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
+function executable(mode) {
+  const name = (mode === "codex-cli" ? "codex" : "claude") + (process.platform === "win32" ? ".exe" : "");
+  const dirs = (process.env.PATH ?? "").split(delimiter).map((dir) => dir.replace(/^"|"$/g, ""));
+  dirs.push(join(homedir(), ".local", "bin"));
+  for (const dir of dirs.filter(isAbsolute)) {
+    const file = join(dir, name);
+    try {
+      if (statSync(file).isFile()) {
+        accessSync(file, constants.X_OK);
+        return file;
+      }
+    } catch {
+    }
+  }
+}
+function cliEnv(mode) {
+  const common = /^(PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|TMP|TEMP|TMPDIR|SYSTEMROOT|WINDIR|LANG|LC_.*|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS)$/i;
+  const auth = mode === "codex-cli" ? /^(CODEX_HOME|CODEX_API_KEY|OPENAI_API_KEY)$/ : /^(CLAUDE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)$/;
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => common.test(key) || auth.test(key)));
+}
+var status = (value) => ({
+  status: value,
+  available: value !== "unavailable",
+  authenticated: value === "ready" ? true : value === "unauthenticated" ? false : null
+});
+function probe(mode) {
+  const file = executable(mode);
+  if (!file)
+    return Promise.resolve(status("unavailable"));
+  return new Promise((resolve) => {
+    let output = "";
+    const child = spawn(file, mode === "codex-cli" ? ["login", "status"] : ["auth", "status", "--json"], {
+      cwd: homedir(),
+      env: cliEnv(mode),
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve(status("unknown"));
+    }, 2500);
+    child.stdout.on("data", capture);
+    if (mode === "codex-cli")
+      child.stderr.on("data", capture);
+    else
+      child.stderr.resume();
+    function capture(chunk) {
+      output = (output + chunk.toString()).slice(0, 8192);
+    }
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(status("unknown"));
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (mode === "codex-cli")
+        return resolve(status(code === 0 ? "ready" : /not logged in/i.test(output) ? "unauthenticated" : "unknown"));
+      try {
+        const loggedIn = record2(JSON.parse(output)).loggedIn;
+        if (loggedIn === true || loggedIn === false)
+          return resolve(status(loggedIn ? "ready" : "unauthenticated"));
+      } catch {
+      }
+      resolve(status("unknown"));
+    });
+  });
+}
+function createCliStatusReader() {
+  let cached;
+  return () => {
+    if (cached && cached.until > Date.now())
+      return cached.result;
+    const read = (mode) => probe(mode).catch(() => status("unknown"));
+    const result = Promise.all([read("codex-cli"), read("claude-cli")]).then(([codex, claude]) => ({ "codex-cli": codex, "claude-cli": claude }));
+    cached = { until: Date.now() + 3e4, result };
+    return result;
+  };
+}
+function promptText(options) {
+  return options.prompt.map((message) => {
+    if (message.role === "system")
+      return `[system]
+${message.content}`;
+    const parts = message.content.flatMap((part) => {
+      if (part.type === "text")
+        return [part.text];
+      if (part.type === "file")
+        throw new Error("CLI endpoints support text prompts only.");
+      if (part.type === "tool-call")
+        return [JSON.stringify({ tool: part.toolName, id: part.toolCallId, input: part.input })];
+      if (part.type === "tool-result") {
+        if (part.output.type === "content") {
+          const text = part.output.value.flatMap((item) => item.type === "text" ? [item.text] : []);
+          return [JSON.stringify({ tool: part.toolName, id: part.toolCallId, text })];
+        }
+        return [JSON.stringify({ tool: part.toolName, id: part.toolCallId, output: part.output })];
+      }
+      return [];
+    });
+    return parts.length ? `[${message.role}]
+${parts.join("\n")}` : "";
+  }).filter(Boolean).join("\n\n");
+}
+function usage(mode, raw) {
+  const claude = mode === "claude-cli";
+  const input = tokens(raw.input_tokens), output = tokens(raw.output_tokens);
+  const read = tokens(claude ? raw.cache_read_input_tokens : raw.cached_input_tokens);
+  const write = tokens(raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens);
+  const reasoning = tokens(claude ? record2(raw.output_tokens_details).thinking_tokens : raw.reasoning_output_tokens);
+  const cached = (read ?? 0) + (write ?? 0);
+  return {
+    inputTokens: { total: input === void 0 ? void 0 : claude ? input + cached : input, noCache: input === void 0 ? void 0 : claude ? input : Math.max(0, input - cached), cacheRead: read, cacheWrite: write },
+    outputTokens: { total: output, text: output !== void 0 && reasoning !== void 0 ? Math.max(0, output - reasoning) : void 0, reasoning }
+  };
+}
+function decoder(mode, emit) {
+  let sequence = 0;
+  let active;
+  let emittedText = false;
+  let partial = false;
+  let error = "";
+  let complete = false;
+  let raw;
+  let counts = usage(mode, {});
+  const end = () => {
+    if (active)
+      emit({ type: `${active.kind}-end`, id: active.id });
+    active = void 0;
+  };
+  function delta(kind, value) {
+    if (typeof value !== "string" || !value)
+      return;
+    if (kind === "text")
+      emittedText = true;
+    if (active?.kind !== kind) {
+      end();
+      active = { kind, id: String(++sequence) };
+      emit({ type: `${kind}-start`, id: active.id });
+    }
+    emit({ type: `${kind}-delta`, id: active.id, delta: value });
+  }
+  return {
+    push(line) {
+      let data;
+      try {
+        data = record2(JSON.parse(line));
+      } catch {
+        return;
+      }
+      if (mode === "codex-cli") {
+        if (data.type === "item.completed") {
+          const item = record2(data.item);
+          if (item.type === "agent_message")
+            delta("text", item.text);
+          if (item.type === "reasoning")
+            delta("reasoning", item.text);
+          end();
+        } else if (data.type === "turn.completed") {
+          complete = true;
+          raw = "stop";
+          counts = usage(mode, record2(data.usage));
+        } else if (data.type === "turn.failed" || data.type === "error") {
+          error = (typeof record2(data.error).message === "string" ? record2(data.error).message : typeof data.message === "string" ? data.message : "").slice(0, 8192);
+          if (data.type === "turn.failed")
+            complete = false;
+        }
+        return;
+      }
+      if (data.type === "stream_event") {
+        const event = record2(data.event), part = record2(event.delta), block = record2(event.content_block);
+        if (event.type === "message_start")
+          partial = false;
+        if (event.type === "content_block_start" || event.type === "content_block_stop")
+          end();
+        if (part.type === "text_delta" || block.type === "text") {
+          partial = true;
+          delta("text", part.text ?? block.text);
+        }
+        if (part.type === "thinking_delta" || block.type === "thinking") {
+          partial = true;
+          delta("reasoning", part.thinking ?? block.thinking);
+        }
+      } else if (data.type === "assistant") {
+        if (data.error)
+          error = typeof data.error === "string" ? data.error.slice(0, 8192) : "";
+        const parts = record2(data.message).content;
+        if (!partial && !data.error && Array.isArray(parts))
+          for (const part of parts) {
+            if (part?.type === "text")
+              delta("text", part.text);
+            if (part?.type === "thinking")
+              delta("reasoning", part.thinking);
+            end();
+          }
+        partial = false;
+      } else if (data.type === "result") {
+        complete = data.is_error !== true && (data.subtype === "success" || data.subtype === void 0);
+        if (!complete)
+          error += typeof data.result === "string" ? data.result.slice(0, 8192) : "";
+        else if (!emittedText)
+          delta("text", data.result);
+        raw = ["end_turn", "stop_sequence", "max_tokens", "refusal"].find((value) => value === data.stop_reason);
+        counts = usage(mode, record2(data.usage));
+      }
+    },
+    finish(code, stderr) {
+      if (code !== 0 || !complete) {
+        if (/not logged in|login required|auth(?:entication)?[_ ]failed|invalid[_ ]api[_ ]key|unauthorized|please run \/login|401\b/i.test(error + stderr)) {
+          throw new Error(`${label(mode)} CLI authentication failed. Sign in on the OpenCode host.`);
+        }
+        throw new Error(`${label(mode)} CLI did not complete the request.`);
+      }
+      end();
+      emit({ type: "finish", finishReason: { unified: raw === "max_tokens" ? "length" : raw === "refusal" ? "content-filter" : "stop", raw }, usage: counts });
+    }
+  };
+}
+function args(mode, model) {
+  return mode === "claude-cli" ? [
+    "--print",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--no-session-persistence",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "",
+    "--disable-slash-commands",
+    "--max-turns",
+    "1",
+    "--model",
+    model
+  ] : [
+    "exec",
+    "--json",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--no-read-memories",
+    "--no-subagents",
+    "--disable",
+    "multi_agent_v2",
+    "--disable",
+    "shell_tool",
+    "--disable",
+    "hooks",
+    "--disable",
+    "plugins",
+    "--web-search",
+    "disabled",
+    "--sandbox",
+    "read-only",
+    "--skip-git-repo-check",
+    "-c",
+    'approval_policy="never"',
+    "--model",
+    model,
+    "-"
+  ];
+}
+function createCliLanguageModel(mode, modelId, lifetime, timeoutMs = DEFAULT_TIMEOUT) {
+  const model = {
+    specificationVersion: "v3",
+    provider: mode,
+    modelId,
+    supportedUrls: {},
+    async doStream(options) {
+      if (!/^[a-z0-9][a-z0-9._:/@+-]{0,255}$/i.test(modelId))
+        throw new Error("The model ID is not supported by the CLI endpoint.");
+      const signal = lifetime && options.abortSignal ? AbortSignal.any([lifetime, options.abortSignal]) : lifetime ?? options.abortSignal;
+      if (signal?.aborted)
+        throw new DOMException("CLI request aborted.", "AbortError");
+      const file = executable(mode);
+      if (!file)
+        throw new Error(`${label(mode)} CLI is not installed on the OpenCode host PATH.`);
+      const text = promptText(options);
+      const input = mode === "codex-cli" ? text : JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text }] } }) + "\n";
+      if (!text || Buffer.byteLength(input) > MAX_INPUT)
+        throw new Error("CLI prompt is empty or too large.");
+      const warnings = [];
+      for (const feature of ["maxOutputTokens", "temperature", "topP", "topK", "stopSequences", "frequencyPenalty", "presencePenalty", "seed", "toolChoice"]) {
+        if (options[feature] !== void 0)
+          warnings.push({ type: "unsupported", feature });
+      }
+      if (options.tools?.length)
+        warnings.push({ type: "unsupported", feature: "tools" });
+      if (options.responseFormat?.type === "json")
+        throw new Error("CLI endpoints do not support structured output.");
+      let cancel = () => {
+      };
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings });
+          const cwd = mkdtempSync(join(tmpdir(), "studio-cli-"));
+          const clean = () => {
+            try {
+              rmSync(cwd, { recursive: true, force: true });
+            } catch {
+            }
+          };
+          let child;
+          try {
+            child = spawn(file, args(mode, modelId), { cwd, env: cliEnv(mode), stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+          } catch {
+            clean();
+            controller.error(new Error(`${label(mode)} CLI could not start.`));
+            return;
+          }
+          const proc = child;
+          let stopped = false, bytes = 0, buffer = "", stderr = "";
+          const parser = decoder(mode, (part) => controller.enqueue(part));
+          const kill = () => {
+            try {
+              if (process.platform !== "win32" && proc.pid)
+                process.kill(-proc.pid, "SIGKILL");
+              else
+                proc.kill("SIGKILL");
+            } catch {
+            }
+          };
+          const settle = () => {
+            stopped = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+          };
+          const stop = (error) => {
+            if (!stopped) {
+              settle();
+              kill();
+              if (error)
+                controller.error(error);
+            }
+          };
+          const abort = () => stop(new DOMException("CLI request aborted.", "AbortError"));
+          const timer = setTimeout(() => stop(new Error(`${label(mode)} CLI request timed out.`)), timeoutMs);
+          cancel = () => stop();
+          signal?.addEventListener("abort", abort, { once: true });
+          proc.stdin.on("error", () => {
+          });
+          proc.stdout.setEncoding("utf8");
+          proc.stdout.on("data", (chunk) => {
+            if (stopped)
+              return;
+            bytes += Buffer.byteLength(chunk);
+            if (bytes > MAX_OUTPUT) {
+              stop(new Error(`${label(mode)} CLI output exceeded the size limit.`));
+              return;
+            }
+            const lines = (buffer + chunk).split("\n");
+            buffer = lines.pop() ?? "";
+            for (const line of lines)
+              parser.push(line);
+          });
+          proc.stderr.on("data", (chunk) => {
+            stderr = (stderr + chunk.toString()).slice(-8192);
+          });
+          proc.on("error", () => stop(new Error(`${label(mode)} CLI could not start.`)));
+          proc.on("close", (code) => {
+            clean();
+            if (stopped)
+              return;
+            settle();
+            if (buffer)
+              parser.push(buffer);
+            try {
+              parser.finish(code, stderr);
+              controller.close();
+            } catch (error) {
+              controller.error(error);
+            }
+          });
+          if (signal?.aborted)
+            abort();
+          else
+            proc.stdin.end(input);
+        },
+        cancel() {
+          cancel();
+        }
+      });
+      return { stream };
+    },
+    async doGenerate(options) {
+      const reader = (await model.doStream(options)).stream.getReader();
+      const content = [];
+      let warnings = [];
+      let finish;
+      try {
+        for (; ; ) {
+          const { done, value } = await reader.read();
+          if (done)
+            break;
+          if (value.type === "stream-start")
+            warnings = value.warnings;
+          if (value.type === "text-start" || value.type === "reasoning-start")
+            content.push({ type: value.type === "text-start" ? "text" : "reasoning", text: "" });
+          if (value.type === "text-delta" || value.type === "reasoning-delta")
+            content[content.length - 1].text += value.delta;
+          if (value.type === "finish")
+            finish = value;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (!finish)
+        throw new Error(`${label(mode)} CLI did not complete the request.`);
+      return { content, finishReason: finish.finishReason, usage: finish.usage, warnings };
+    }
+  };
+  return model;
+}
+
 // dist/server/provider-service.js
 import { createHash as createHash4 } from "node:crypto";
 
@@ -1277,8 +1834,23 @@ function reconcileInventory(previous, listed, complete) {
 // dist/shared/endpoints.js
 var CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 var RESPONSES_PACKAGE = `${CHAT_PACKAGE}/responses`;
+var CODEX_CLI_PACKAGE = "aisdk:@hermes-model-studio/codex-cli";
+var CLAUDE_CLI_PACKAGE = "aisdk:@hermes-model-studio/claude-cli";
 function isEndpointMode(value) {
-  return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages";
+  return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages" || value === "codex-cli" || value === "claude-cli";
+}
+function isCliEndpointMode(value) {
+  return value === "codex-cli" || value === "claude-cli";
+}
+function cliEndpointPackage(mode) {
+  return mode === "codex-cli" ? CODEX_CLI_PACKAGE : CLAUDE_CLI_PACKAGE;
+}
+function packageCliMode(pkg) {
+  if (pkg === CODEX_CLI_PACKAGE)
+    return "codex-cli";
+  if (pkg === CLAUDE_CLI_PACKAGE)
+    return "claude-cli";
+  return void 0;
 }
 function packageProtocol(pkg) {
   if (pkg === RESPONSES_PACKAGE)
@@ -1311,10 +1883,10 @@ function detectEndpoint(metadata) {
       for (const [key, route] of entries) {
         if (!route || typeof route !== "object" || Array.isArray(route))
           return void 0;
-        const { status, path: path4 } = route;
-        if (status === "unsupported")
+        const { status: status2, path: path4 } = route;
+        if (status2 === "unsupported")
           continue;
-        if (status !== "supported" || typeof path4 !== "string" || !path4.startsWith("/"))
+        if (status2 !== "supported" || typeof path4 !== "string" || !path4.startsWith("/"))
           return void 0;
         values.push(key, path4);
       }
@@ -3770,7 +4342,7 @@ async function discoverAndEnrich(baseURL, options = {}) {
     }
     const released = meta?.release_date ? Date.parse(meta.release_date) : Number.NaN;
     const rawStatus = meta?.status;
-    const status = typeof rawStatus === "string" && STATUSES.has(rawStatus) ? rawStatus : "active";
+    const status2 = typeof rawStatus === "string" && STATUSES.has(rawStatus) ? rawStatus : "active";
     const endpoint = detectEndpoint(item);
     nativeModels.push({
       id,
@@ -3787,7 +4359,7 @@ async function discoverAndEnrich(baseURL, options = {}) {
       limit,
       cost,
       released: Number.isFinite(released) ? released : 0,
-      status
+      status: status2
     });
   }
   return { nativeModels, complete: complete && nativeModels.length === items.length, rawById, headers, extra, latencyMs, fetchedAt: Date.now() };
@@ -3867,7 +4439,8 @@ function checkpoint(signal) {
   if (signal.aborted)
     throw new CancelledError();
 }
-function createProviderService(host, options, store, emitEvent) {
+function createProviderService(host, options, store, emitEvent, cliHookAvailable = false) {
+  const readCliStatus = createCliStatusReader();
   const inventory = /* @__PURE__ */ new Map();
   const metadataCache = /* @__PURE__ */ new Map();
   const inventoryCachePath = path3.join(process.env.XDG_CACHE_HOME || path3.join(os3.homedir() || os3.tmpdir(), ".cache"), "opencode-model-studio", "provider-inventory.json");
@@ -3949,9 +4522,11 @@ function createProviderService(host, options, store, emitEvent) {
   let catalogQueue = Promise.resolve();
   const catalogCache = /* @__PURE__ */ new Map();
   const CATALOG_CACHE_TTL = 5e3;
+  let catalogRevision = 0;
   let providersCache;
   const PROVIDERS_CACHE_TTL = 3e3;
   function invalidateCatalogCache() {
+    catalogRevision++;
     catalogCache.clear();
   }
   function invalidateProvidersCache() {
@@ -3969,6 +4544,7 @@ function createProviderService(host, options, store, emitEvent) {
   let cachedUniversalEfforts = true;
   let cachedDisplayStyle = options.displayStyle;
   let cachedDiscoverOverrides = {};
+  let cachedLimitOverrides = {};
   let cachedModelEndpoints = {};
   const configuredLimits = /* @__PURE__ */ new Map();
   const configuredModelPackages = /* @__PURE__ */ new Map();
@@ -3979,12 +4555,15 @@ function createProviderService(host, options, store, emitEvent) {
     const entry = inventory.get(model.providerID);
     const hint = entry?.source === candidates.get(model.providerID)?.source ? entry?.models.find((item) => item.id === model.id)?.endpoint : void 0;
     const detected = hint === "responses" || hint === "chat-completions" ? hint : null;
+    const selectedCli = packageCliMode(model.package);
+    const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
     return {
       mode,
-      effective: packageProtocol(model.package ?? providerPackage) ?? null,
+      effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
       detected,
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
-      editable: packageProtocol(providerPackage) !== void 0 && packageProtocol(model.package ?? providerPackage) !== void 0
+      editable: packageProtocol(providerPackage) !== void 0 && packageProtocol(originalPackage) !== void 0,
+      supportsCli: cliHookAvailable && (model.type === void 0 || model.type === "chat" || model.type === "language" || model.type === "text") && (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text"))
     };
   }
   async function resolveModelEndpoint(input) {
@@ -4003,11 +4582,12 @@ function createProviderService(host, options, store, emitEvent) {
       if (!model) {
         const configured = configuredModelPackages.get(JSON.stringify([input.providerID, input.modelID]));
         const override = cachedModelEndpoints[JSON.stringify([input.providerID, input.modelID])] ?? "auto";
-        const info = endpointInfo({ providerID: input.providerID, id: input.modelID }, provider.package, configured);
-        const effective = override === "auto" ? configured ? packageProtocol(configured) : info.detected ?? info.effective : override === "provider-default" ? info.effective : override;
-        return { ...info, effective: effective ?? null };
+        const info2 = endpointInfo({ providerID: input.providerID, id: input.modelID }, provider.package, configured);
+        const effective = override === "auto" ? configured ? packageProtocol(configured) : info2.detected ?? info2.effective : override === "provider-default" ? info2.effective : isCliEndpointMode(override) ? null : override;
+        return { ...info2, supportsCli: false, effective: effective ?? null };
       }
-      return endpointInfo(model, provider.package);
+      const info = endpointInfo(model, provider.package);
+      return info.supportsCli ? { ...info, cli: await readCliStatus() } : info;
     } catch {
       return fallback;
     }
@@ -4023,7 +4603,12 @@ function createProviderService(host, options, store, emitEvent) {
       ]);
       const model = models.find((item) => item.providerID === input.providerID && item.id === input.modelID);
       const provider = providers.find((item) => item.id === input.providerID);
-      if (!model || !provider || !endpointInfo(model, provider.package).editable || !host.model?.reload) {
+      const info = model && provider ? endpointInfo(model, provider.package) : void 0;
+      if (isCliEndpointMode(input.mode) && !info?.supportsCli) {
+        return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
+      }
+      const restore = input.mode === "auto" && isCliEndpointMode(info?.mode);
+      if (!model || !provider || !(isCliEndpointMode(input.mode) || restore || info?.editable) || !host.model?.reload) {
         return { ok: false, message: "Endpoint switching is available for configured OpenAI-compatible text models only." };
       }
       if (input.mode === "anthropic-messages") {
@@ -4046,6 +4631,9 @@ function createProviderService(host, options, store, emitEvent) {
     cachedUniversalEfforts = settings.universalReasoningEfforts;
     cachedDisplayStyle = settings.displayStyle;
     cachedDiscoverOverrides = settings.providerDiscoverOverrides;
+    if (JSON.stringify(cachedLimitOverrides) !== JSON.stringify(settings.limitOverrides ?? {}))
+      invalidateCatalogCache();
+    cachedLimitOverrides = settings.limitOverrides ?? {};
   }
   function effectiveDiscoverOption(id) {
     if (id in cachedDiscoverOverrides)
@@ -4075,9 +4663,9 @@ ${candidate.source}`;
     promise.then(() => background.delete(promise), () => background.delete(promise));
     return promise;
   }
-  function explicitModels(id, record2) {
+  function explicitModels(id, record3) {
     const ours = injected.get(id);
-    for (const modelID of record2.models.keys()) {
+    for (const modelID of record3.models.keys()) {
       if (!ours?.has(modelID))
         return true;
     }
@@ -4086,12 +4674,12 @@ ${candidate.source}`;
   function selectCandidates(records) {
     const next = /* @__PURE__ */ new Map();
     const known = /* @__PURE__ */ new Map();
-    for (const record2 of records) {
-      const id = record2.provider.id;
-      const baseURL = stringSetting(record2.provider.settings, "baseURL");
-      const integrationID = record2.provider.integrationID ?? id;
-      const settingsKey = stringSetting(record2.provider.settings, "apiKey");
-      const pkg = record2.provider.package;
+    for (const record3 of records) {
+      const id = record3.provider.id;
+      const baseURL = stringSetting(record3.provider.settings, "baseURL");
+      const integrationID = record3.provider.integrationID ?? id;
+      const settingsKey = stringSetting(record3.provider.settings, "apiKey");
+      const pkg = record3.provider.package;
       known.set(id, {
         id,
         integrationID,
@@ -4109,7 +4697,7 @@ ${candidate.source}`;
       if (discoverFlag !== true) {
         if (NATIVE_DISCOVERY.has(id))
           continue;
-        if (explicitModels(id, record2))
+        if (explicitModels(id, record3))
           continue;
       }
       next.set(id, {
@@ -4264,9 +4852,9 @@ ${candidate.source}`;
       }
       configuredModelPackages.clear();
       for (const model of editor.list()) {
-        const record2 = editor.provider.get(model.providerID);
-        const providerPackage = record2?.provider?.package;
-        const raw = record2?.models?.get(model.id);
+        const record3 = editor.provider.get(model.providerID);
+        const providerPackage = record3?.provider?.package;
+        const raw = record3?.models?.get(model.id);
         const configuredPackage = raw?.package ?? (model.package !== providerPackage ? model.package : void 0);
         const ref = JSON.stringify([model.providerID, model.id]);
         if (!injected.get(model.providerID)?.has(model.id)) {
@@ -4275,14 +4863,31 @@ ${candidate.source}`;
           else
             configuredLimits.delete(ref);
         }
-        const tier = tierBudget(model.modelID ?? model.id, model.providerID, record2?.provider?.settings?.baseURL);
+        const tier = tierBudget(model.modelID ?? model.id, model.providerID, record3?.provider?.settings?.baseURL);
         if (tier)
           editor.update(model.providerID, model.id, (draft) => {
             draft.limit = cappedLimits(tier, configuredLimits.get(ref) ?? {}, readLimits(draft));
           });
+        const providerLimitOverride = cachedLimitOverrides[JSON.stringify([model.providerID])];
+        const modelLimitOverride = cachedLimitOverrides[ref];
+        if (providerLimitOverride || modelLimitOverride)
+          editor.update(model.providerID, model.id, (draft) => {
+            const effective = overrideLimits(readLimits(draft), providerLimitOverride, modelLimitOverride, tier);
+            draft.limit = { ...draft.limit, ...effective };
+          });
         if (typeof configuredPackage === "string")
           configuredModelPackages.set(JSON.stringify([model.providerID, model.id]), configuredPackage);
         const info = endpointInfo(model, providerPackage, configuredPackage);
+        if (isCliEndpointMode(info.mode)) {
+          const cliPackage = cliEndpointPackage(info.mode);
+          editor.update(model.providerID, model.id, (draft) => {
+            if (info.supportsCli)
+              draft.package = cliPackage;
+            else
+              draft.enabled = false;
+          });
+          continue;
+        }
         if (!info.editable)
           continue;
         const protocol = info.mode === "responses" || info.mode === "chat-completions" ? info.mode : info.mode === "auto" && !configuredPackage ? info.detected : null;
@@ -4364,6 +4969,7 @@ ${candidate.source}`;
       checkpoint(signal);
       await host.model?.reload?.();
       checkpoint(signal);
+      invalidateCatalogCache();
     });
   }
   async function ensureObserved(signal) {
@@ -5255,9 +5861,9 @@ ${source}`);
     const results = await Promise.all(saved.apiKeys.map(async (slot) => {
       const res = await testProvider({ providerID: input.providerID, baseURL, keyId: slot.id }, callerSignal);
       const msg = res.message ?? "";
-      const status = res.ok ? "ok" : /401|403|unauthoriz|forbidden/i.test(msg) ? "auth_failed" : /402|quota|billing|credit/i.test(msg) ? "billing_required" : /429|rate.?limit/i.test(msg) ? "rate_limited" : "error";
+      const status2 = res.ok ? "ok" : /401|403|unauthoriz|forbidden/i.test(msg) ? "auth_failed" : /402|quota|billing|credit/i.test(msg) ? "billing_required" : /429|rate.?limit/i.test(msg) ? "rate_limited" : "error";
       await store.recordProviderKeyHealth(input.providerID, slot.id, {
-        status,
+        status: status2,
         checkedAt: Date.now(),
         ...typeof res.latencyMs === "number" ? { latencyMs: res.latencyMs } : {},
         message: msg.slice(0, 160)
@@ -5266,7 +5872,7 @@ ${source}`);
         keyId: slot.id,
         label: slot.label,
         ok: res.ok,
-        status,
+        status: status2,
         ...typeof res.latencyMs === "number" ? { latencyMs: res.latencyMs } : {},
         message: msg.slice(0, 160)
       };
@@ -5311,8 +5917,8 @@ ${source}`);
             const body = await resp.json().catch(() => null);
             return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: true, status: "online", latencyMs, ...Array.isArray(body?.data) ? { modelCount: body.data.length } : {}, checkedAt: Date.now(), message: "Online" };
           }
-          const status = resp.status === 401 || resp.status === 403 ? "auth_required" : resp.status === 402 ? "quota_exhausted" : "offline";
-          return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: false, status, latencyMs, checkedAt: Date.now(), message: `HTTP ${resp.status}` };
+          const status2 = resp.status === 401 || resp.status === 403 ? "auth_required" : resp.status === 402 ? "quota_exhausted" : "offline";
+          return { providerID: p.id, name: p.name, baseURL: p.baseURL, ok: false, status: status2, latencyMs, checkedAt: Date.now(), message: `HTTP ${resp.status}` };
         } finally {
           clearTimeout(timerId);
         }
@@ -5391,7 +5997,7 @@ ${source}`);
       const inv = inventory.get(id);
       const meta = metadataCache.get(id);
       const lastError = lastErrors.get(id);
-      const status = lastError ?? meta?.result.status ?? (inv ? `Discovered ${inv.models.length} model(s)` : discoveryMode === "explicit" ? "Configured / static" : "Ready");
+      const status2 = lastError ?? meta?.result.status ?? (inv ? `Discovered ${inv.models.length} model(s)` : discoveryMode === "explicit" ? "Configured / static" : "Ready");
       const apiMode = packageProtocol(pkg);
       return {
         id,
@@ -5407,7 +6013,7 @@ ${source}`);
         ...discoverOverride !== void 0 ? { discoverOverride } : {},
         modelCount: modelCounts.get(id) ?? 0,
         dynamicModelCount: inv?.models.length ?? 0,
-        status,
+        status: status2,
         ...lastError ? { lastError } : {},
         ...inv?.refreshedAt ? { refreshedAt: inv.refreshedAt } : {},
         ...pending.has(id) ? { pending: true } : {},
@@ -5588,11 +6194,11 @@ ${source}`);
           if (metadataCache.get(id) !== previous || inventory.get(id) !== entry)
             continue;
           const message = error instanceof Error ? error.message : "";
-          const status = /^HTTP \d+$|^Model response exceeds 8 MiB$|^Unrecognized model response$/.test(message) ? message : "Metadata unavailable (timeout, network or invalid response)";
+          const status2 = /^HTTP \d+$|^Model response exceeds 8 MiB$|^Unrecognized model response$/.test(message) ? message : "Metadata unavailable (timeout, network or invalid response)";
           if (previous?.fingerprint === fp && previous.result.models) {
-            result = { ...previous.result, status: `Using cached metadata (${status})` };
+            result = { ...previous.result, status: `Using cached metadata (${status2})` };
           } else {
-            result = { status };
+            result = { status: status2 };
           }
         }
         metadataCache.set(id, { fingerprint: fp, time: Date.now(), result, history });
@@ -5632,13 +6238,15 @@ ${source}`);
       const metadata = linked && !remote?.canonical_model_id ? { id: model.id, ...remote, canonical_model_id: linked } : remote;
       const ref = JSON.stringify([model.providerID, model.id]);
       const row = normalizeModel(model, providerByID.get(model.providerID) ?? {}, metadata, secretList, { skipSelectionKey: input.compact, configured: configuredLimits.get(ref) });
-      return withdrawn.has(ref) || missingConfigured.get(model.providerID)?.has(fingerprint(model.modelID ?? model.id)) ? { ...row, missingFromProvider: true } : row;
+      const tier = tierBudget(model.modelID ?? model.id, model.providerID, providerByID.get(model.providerID)?.settings?.baseURL);
+      const limited = applyCatalogLimits(row, cachedLimitOverrides, tier);
+      return withdrawn.has(ref) || missingConfigured.get(model.providerID)?.has(fingerprint(model.modelID ?? model.id)) ? { ...limited, missingFromProvider: true } : limited;
     });
-    let usage = null;
+    let usage2 = null;
     try {
-      usage = sanitize((await host.experimental?.usage?.limits?.())?.data, secretList) ?? null;
+      usage2 = sanitize((await host.experimental?.usage?.limits?.())?.data, secretList) ?? null;
     } catch {
-      usage = null;
+      usage2 = null;
     }
     const providerRows = targets.map(({ provider }) => {
       const result = results.get(provider.id);
@@ -5658,14 +6266,14 @@ ${source}`);
         ...compactCatalogModels(rows),
         providers: providerRows,
         updatedAt,
-        usage
+        usage: usage2
       };
     }
     return {
       models: rows,
       providers: providerRows,
       updatedAt,
-      usage
+      usage: usage2
     };
   }
   function getCatalog(input = {}, callerSignal) {
@@ -5675,8 +6283,10 @@ ${source}`);
         const cached = catalogCache.get(cacheKey);
         if (cached && Date.now() - cached.time < CATALOG_CACHE_TTL)
           return Promise.resolve(cached.result);
+        const revision = catalogRevision;
         return buildCatalog(input, callerSignal).then((result2) => {
-          catalogCache.set(cacheKey, { time: Date.now(), result: result2 });
+          if (revision === catalogRevision)
+            catalogCache.set(cacheKey, { time: Date.now(), result: result2 });
           return result2;
         });
       }
@@ -7973,6 +8583,8 @@ var VERIFICATION_LIMIT = 5e3;
 var STYLE_BANK_LIMIT = 500;
 var HISTORY_LIMIT = 10;
 var AA_MATCHES_LIMIT = 2e3;
+var TOKEN_LIMITS_MAX = 1e8;
+var MAX_LIMIT_OVERRIDES = 5e3;
 var CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 function boundedId(value, max, allowEmpty = false) {
   if (typeof value !== "string" || value.length > max || CONTROL_CHARS.test(value))
@@ -7981,6 +8593,28 @@ function boundedId(value, max, allowEmpty = false) {
     return null;
   return value;
 }
+function readFailures(value) {
+  if (!Array.isArray(value))
+    return [];
+  const failures = [];
+  for (const item of value.slice(0, FAILURE_LIMIT)) {
+    if (!isRecord2(item))
+      continue;
+    const { checkedAt, httpStatus: httpStatus2, timeout } = item;
+    if (typeof checkedAt !== "number" || !Number.isSafeInteger(checkedAt) || checkedAt <= 0)
+      continue;
+    const diagnostic = projectDiagnostic(item);
+    if (item.hint !== diagnostic.hint)
+      continue;
+    failures.push({
+      ...diagnostic,
+      checkedAt,
+      ...timeout === true && { timeout },
+      ...typeof httpStatus2 === "number" && Number.isInteger(httpStatus2) && httpStatus2 >= 100 && httpStatus2 <= 599 && { httpStatus: httpStatus2 }
+    });
+  }
+  return failures;
+}
 function normalizeQuickTest(raw, checkedAt) {
   if (!isRecord2(raw) || typeof checkedAt !== "number" || !Number.isSafeInteger(checkedAt) || checkedAt <= 0)
     return null;
@@ -7988,8 +8622,8 @@ function normalizeQuickTest(raw, checkedAt) {
   const modelID = boundedId(raw.modelID, 1024);
   if (!providerID || !modelID || modelRef({ providerID, id: modelID }).length > 2048)
     return null;
-  const { status, completionTokens, tokensPerSecond, estimated, httpStatus: httpStatus2, timeout } = raw;
-  if (status !== "success" && status !== "error")
+  const { status: status2, completionTokens, tokensPerSecond, estimated, httpStatus: httpStatus2, timeout } = raw;
+  if (status2 !== "success" && status2 !== "error")
     return null;
   if (completionTokens !== void 0 && (typeof completionTokens !== "number" || !Number.isSafeInteger(completionTokens) || completionTokens < 0))
     return null;
@@ -8004,7 +8638,7 @@ function normalizeQuickTest(raw, checkedAt) {
   return {
     providerID,
     modelID,
-    status,
+    status: status2,
     checkedAt,
     ...completionTokens !== void 0 && { completionTokens },
     ...tokensPerSecond !== void 0 && { tokensPerSecond },
@@ -8029,6 +8663,58 @@ function canonicalModelRef(ref) {
   } catch {
     return null;
   }
+}
+function normalizeTokenLimits(raw) {
+  if (!isRecord2(raw) || Object.keys(raw).some((key) => !["context", "input", "output"].includes(key)))
+    return null;
+  const result = {};
+  for (const key of ["context", "input", "output"]) {
+    const value = raw[key];
+    if (value === void 0)
+      continue;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > TOKEN_LIMITS_MAX)
+      return null;
+    result[key] = value;
+  }
+  if (result.context !== void 0 && (result.input !== void 0 && result.input > result.context || result.output !== void 0 && result.output > result.context))
+    return null;
+  return result;
+}
+function sanitizeLimitOverrides(raw) {
+  if (!isRecord2(raw))
+    return {};
+  const result = {};
+  for (const [key, value] of Object.entries(raw).slice(0, MAX_LIMIT_OVERRIDES)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 1 && parsed.length !== 2)
+      continue;
+    const providerID = boundedId(parsed[0], 128);
+    const modelID = parsed.length === 2 ? boundedId(parsed[1], 1024) : void 0;
+    if (!providerID || parsed.length === 2 && !modelID)
+      continue;
+    const canonical = JSON.stringify(parsed.length === 1 ? [providerID] : [providerID, modelID]);
+    const limits = normalizeTokenLimits(value);
+    if (limits && Object.keys(limits).length && canonical === key)
+      result[key] = limits;
+  }
+  return result;
+}
+function validateLimitOverride(patch) {
+  if (!isRecord2(patch) || Object.keys(patch).some((key) => !["providerID", "modelID", "limits"].includes(key))) {
+    throw Object.assign(new Error("Invalid token limit override."), { code: "invalid_input" });
+  }
+  const providerID = boundedId(patch.providerID, 128);
+  const modelID = patch.modelID === void 0 ? void 0 : boundedId(patch.modelID, 1024);
+  const limits = normalizeTokenLimits(patch.limits);
+  if (!providerID || patch.modelID !== void 0 && !modelID || !limits) {
+    throw Object.assign(new Error("Token limits must be positive whole numbers no greater than 100000000; input and output must fit the context window."), { code: "invalid_input" });
+  }
+  return { key: JSON.stringify(modelID ? [providerID, modelID] : [providerID]), limits };
 }
 function updateVisibility(current, patch, kind) {
   if (patch === void 0)
@@ -8136,6 +8822,7 @@ function parseOptions(raw) {
 }
 function defaultSettings(options) {
   return {
+    limitOverrides: {},
     aaUsePro: false,
     universalReasoningEfforts: true,
     defaultProviderScope: "global",
@@ -8159,6 +8846,7 @@ function sanitizeSettings(raw, fallback) {
     }
   }
   return {
+    limitOverrides: sanitizeLimitOverrides(raw.limitOverrides),
     aaUsePro: typeof raw.aaUsePro === "boolean" ? raw.aaUsePro : fallback.aaUsePro,
     universalReasoningEfforts: typeof raw.universalReasoningEfforts === "boolean" ? raw.universalReasoningEfforts : fallback.universalReasoningEfforts,
     defaultProviderScope: scope(raw.defaultProviderScope) ?? fallback.defaultProviderScope,
@@ -8212,10 +8900,10 @@ function normalizeVerificationEntry(ref, raw) {
     mismatch: h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence" ? h.mismatch : "unknown"
   })) : [];
   const rawLabel = typeof raw.label === "string" ? raw.label : null;
-  const label = rawLabel && !INVALID_DUBIAS_LABELS.has(rawLabel) ? rawLabel : null;
+  const label2 = rawLabel && !INVALID_DUBIAS_LABELS.has(rawLabel) ? rawLabel : null;
   const probability = typeof raw.probability === "number" && Number.isFinite(raw.probability) ? raw.probability : null;
   const decision = typeof raw.decision === "string" ? raw.decision : null;
-  const topMatch = matches[0] && !INVALID_DUBIAS_LABELS.has(matches[0].label) ? matches[0] : label ? { label, model: label, probability } : null;
+  const topMatch = matches[0] && !INVALID_DUBIAS_LABELS.has(matches[0].label) ? matches[0] : label2 ? { label: label2, model: label2, probability } : null;
   const mismatch = raw.mismatch === "match" || raw.mismatch === "mismatch" || raw.mismatch === "low_confidence" ? raw.mismatch : classifyVerificationMismatch({ id: modelID }, topMatch, decision);
   const ccfp = isRecord2(raw.ccfp) && typeof raw.ccfp.decision === "string" ? { ...raw.ccfp, reasons: stringArray(raw.ccfp.reasons) } : void 0;
   const style = isRecord2(raw.style) && typeof raw.style.decision === "string" ? raw.style : void 0;
@@ -8225,7 +8913,7 @@ function normalizeVerificationEntry(ref, raw) {
     providerID,
     modelID,
     ...typeof raw.variant === "string" ? { variant: raw.variant } : {},
-    label,
+    label: label2,
     probability,
     decision,
     matches: matches.filter((m) => !INVALID_DUBIAS_LABELS.has(m.label)),
@@ -8359,11 +9047,22 @@ var StudioStore = class {
   async updateSettings(patch) {
     return this.serialize(async () => {
       const current = this.backend ? sanitizeSettings(await this.backend.get(SETTINGS_KEY), this.defaults) : await this.getSettings();
-      const { aaMatch, aaMatchBatch, providerVisibility, modelVisibility, ...rest } = patch ?? {};
-      if (Object.hasOwn(rest, "hiddenProviderIDs") || Object.hasOwn(rest, "hiddenModelRefs")) {
+      const { aaMatch, aaMatchBatch, providerVisibility, modelVisibility, limitOverride, ...rest } = patch ?? {};
+      if (Object.hasOwn(rest, "hiddenProviderIDs") || Object.hasOwn(rest, "hiddenModelRefs") || Object.hasOwn(rest, "limitOverrides")) {
         throw Object.assign(new Error("Update one provider or model at a time."), { code: "invalid_input" });
       }
       const aaMatches = { ...current.aaMatches ?? {} };
+      const limitOverrides = { ...current.limitOverrides ?? {} };
+      if (limitOverride !== void 0) {
+        const validated = validateLimitOverride(limitOverride);
+        if (Object.keys(validated.limits).length)
+          limitOverrides[validated.key] = validated.limits;
+        else
+          delete limitOverrides[validated.key];
+        if (Object.keys(limitOverrides).length > MAX_LIMIT_OVERRIDES) {
+          throw Object.assign(new Error("Token limit override limit reached."), { code: "invalid_input" });
+        }
+      }
       const pendingPatches = [];
       if (aaMatch !== void 0)
         pendingPatches.push(validateAaMatch(aaMatch));
@@ -8391,6 +9090,7 @@ var StudioStore = class {
         providerDiscoverOverrides: rest.providerDiscoverOverrides ?? current.providerDiscoverOverrides,
         hiddenProviderIDs: updateVisibility(current.hiddenProviderIDs, providerVisibility, "provider"),
         hiddenModelRefs: updateVisibility(current.hiddenModelRefs, modelVisibility, "model"),
+        limitOverrides,
         aaMatches
       }, this.defaults);
       if (this.backend) {
@@ -8446,26 +9146,39 @@ var StudioStore = class {
     for (const [ref, value] of Object.entries(raw)) {
       if (!isRecord2(value))
         continue;
-      const record2 = normalizeQuickTest(value, value.checkedAt);
-      if (record2 && ref === modelRef({ providerID: record2.providerID, id: record2.modelID }))
-        entries.push([ref, record2]);
+      const record3 = normalizeQuickTest(value, value.checkedAt);
+      if (!record3 || ref !== modelRef({ providerID: record3.providerID, id: record3.modelID }))
+        continue;
+      const failures = readFailures(value.failures);
+      entries.push([ref, failures.length ? { ...record3, failures } : record3]);
     }
     entries.sort((a, b) => b[1].checkedAt - a[1].checkedAt);
     return Object.fromEntries(entries.slice(0, QUICK_TEST_LIMIT));
   }
   async saveQuickTest(input) {
     return this.serialize(async () => {
-      const record2 = normalizeQuickTest(input, Date.now());
-      if (!record2)
+      const record3 = normalizeQuickTest(input, Date.now());
+      const raw = isRecord2(input) ? input.diagnostic : void 0;
+      const diagnostic = isRecord2(raw) ? projectDiagnostic(raw) : void 0;
+      const invalidDiagnostic = raw !== void 0 && (!isRecord2(raw) || !diagnostic || record3?.status !== "error" || ["hint", "elapsedMs", "tag", "name", "reason", "causeName", "causeStatus"].some((k) => Object.hasOwn(raw, k) && !Object.hasOwn(diagnostic, k)));
+      if (!record3 || invalidDiagnostic) {
         throw Object.assign(new Error("Invalid quick test result."), { code: "invalid_input" });
+      }
       if (!this.backend)
         throw new Error("Persistent quick test storage unavailable");
       const records = await this.listQuickTests();
-      const ref = modelRef({ providerID: record2.providerID, id: record2.modelID });
+      const ref = modelRef({ providerID: record3.providerID, id: record3.modelID });
+      const previous = records[ref];
+      const failures = [...previous?.failures ?? []];
+      if (previous?.status === "error" && !failures.length)
+        failures.push(failureOf(previous));
+      if (record3.status === "error")
+        failures.unshift(failureOf(record3, diagnostic));
+      const saved = failures.length ? { ...record3, failures: failures.slice(0, FAILURE_LIMIT) } : record3;
       delete records[ref];
       const retained = Object.fromEntries(Object.entries(records).slice(0, QUICK_TEST_LIMIT - 1));
-      await this.backend.set(QUICK_TESTS_KEY, { [ref]: record2, ...retained });
-      return record2;
+      await this.backend.set(QUICK_TESTS_KEY, { [ref]: saved, ...retained });
+      return saved;
     });
   }
   async listVerifications() {
@@ -8724,18 +9437,18 @@ var StudioStore = class {
       await this.persistProviderKeys({ ...raw, [providerID]: { ...bucket, keys } });
     });
   }
-  buildSlot(label, rawApiKey, createdAt) {
+  buildSlot(label2, rawApiKey, createdAt) {
     const envVar = parseEnvRef(rawApiKey);
     if (envVar) {
-      return { id: randomUUID(), label, key: `$${envVar}`, source: "env", envVar, createdAt };
+      return { id: randomUUID(), label: label2, key: `$${envVar}`, source: "env", envVar, createdAt };
     }
-    return { id: randomUUID(), label, key: rawApiKey, source: "stored", createdAt };
+    return { id: randomUUID(), label: label2, key: rawApiKey, source: "stored", createdAt };
   }
   async addProviderKey(providerID, input, existingActiveKey) {
     return this.serialize(async () => {
-      const label = boundedId(input.label?.trim(), 64);
+      const label2 = boundedId(input.label?.trim(), 64);
       const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
-      if (!label)
+      if (!label2)
         throw new Error("API key label is required (max 64 characters).");
       if (!apiKey || apiKey.length > 4096 || CONTROL_CHARS.test(apiKey)) {
         throw new Error("Invalid API key value.");
@@ -8751,7 +9464,7 @@ var StudioStore = class {
       if (bucket.keys.length >= PROVIDER_KEYS_PER_PROVIDER_LIMIT) {
         throw new Error(`Maximum of ${PROVIDER_KEYS_PER_PROVIDER_LIMIT} API keys reached for '${providerID}'.`);
       }
-      const newSlot = this.buildSlot(label, apiKey, Date.now());
+      const newSlot = this.buildSlot(label2, apiKey, Date.now());
       bucket.keys.push(newSlot);
       const shouldActivate = input.activate !== false || !bucket.activeId;
       if (shouldActivate)
@@ -8770,14 +9483,14 @@ var StudioStore = class {
       }
       const now = Date.now();
       const prepared = entries.map((item, idx) => {
-        const label = boundedId(item.label?.trim(), 64);
+        const label2 = boundedId(item.label?.trim(), 64);
         const apiKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
-        if (!label)
+        if (!label2)
           throw new Error("API key label is required (max 64 characters).");
         if (!apiKey || apiKey.length > 4096 || CONTROL_CHARS.test(apiKey)) {
           throw new Error("Invalid API key value.");
         }
-        return this.buildSlot(label, apiKey, now + idx);
+        return this.buildSlot(label2, apiKey, now + idx);
       });
       const raw = await this.loadProviderKeysRaw();
       const bucket = raw[providerID] ? { activeId: raw[providerID].activeId, rotation: raw[providerID].rotation ?? "manual", keys: [...raw[providerID].keys] } : { activeId: null, rotation: "manual", keys: [] };
@@ -8959,28 +9672,12 @@ var ERROR_DETAILS = {
   server_error: "Upstream provider server error. Retry later.",
   unsupported_parameter: "Unsupported parameter in the generation request. Check the provider's supported settings."
 };
-var SAFE_ERROR_LABELS = /* @__PURE__ */ new Set([
-  "Error",
-  "TypeError",
-  "AbortError",
-  "TimeoutError",
-  "ClientError",
-  "AIError",
-  "ModelNotFoundError",
-  "ProviderNotFoundError",
-  "UnsupportedModelError",
-  "Generate.ModelNotFoundError",
-  "Generate.ProviderNotFoundError",
-  "Generate.UnsupportedModelError",
-  "InvalidRequest",
-  "Transport",
-  "provider"
-]);
+var SAFE_ERROR_LABELS = new Set(ERROR_LABELS);
 function httpStatus(value) {
   if (typeof value !== "number" && !(typeof value === "string" && /^\d{3}$/.test(value)))
     return void 0;
-  const status = Number(value);
-  return Number.isInteger(status) && status >= 100 && status <= 599 ? status : void 0;
+  const status2 = Number(value);
+  return Number.isInteger(status2) && status2 >= 100 && status2 <= 599 ? status2 : void 0;
 }
 function classifyErrorHint(error, detail) {
   const classification = error?.reason?.classification ?? error?.classification;
@@ -9022,8 +9719,8 @@ function classifyErrorHint(error, detail) {
   if (/unsupported.*parameter|unknown.*parameter|unrecognized.*parameter|parameter.*not supported/i.test(combined)) {
     return "unsupported_parameter";
   }
-  const status = httpStatus(error?.status ?? error?.statusCode ?? error?.http?.status ?? error?.reason?.http?.status ?? error?.response?.status ?? error?.cause?.status ?? error?.cause?.statusCode ?? error?.cause?.http?.status ?? error?.cause?.response?.status);
-  if (status !== void 0 && status >= 500 || /bad gateway|service unavailable|overloaded/i.test(combined)) {
+  const status2 = httpStatus(error?.status ?? error?.statusCode ?? error?.http?.status ?? error?.reason?.http?.status ?? error?.response?.status ?? error?.cause?.status ?? error?.cause?.statusCode ?? error?.cause?.http?.status ?? error?.cause?.response?.status);
+  if (status2 !== void 0 && status2 >= 500 || /bad gateway|service unavailable|overloaded/i.test(combined)) {
     return "server_error";
   }
   return void 0;
@@ -9074,9 +9771,17 @@ var plugin = {
     const store = new StudioStore(ctx.storage, options);
     const analysis = createAnalysis(ctx);
     let emitRpcEvent;
+    const aisdk = ctx.aisdk;
+    const cliHook = await aisdk?.hook("sdk", (event) => {
+      const mode = packageCliMode(event.model.package) ?? packageCliMode(event.package);
+      if (!mode)
+        return;
+      const languageModel = (id) => createCliLanguageModel(mode, id ?? event.model.modelID ?? event.model.id, lifetime.signal);
+      event.sdk = Object.assign(languageModel, { languageModel });
+    });
     const service = createProviderService(ctx, options, store, (name, data) => {
       emitRpcEvent?.(name, data);
-    });
+    }, Boolean(aisdk));
     const initialSettings = await store.getSettings();
     service.syncSettingsCache(initialSettings);
     service.syncModelEndpoints(await store.getModelEndpoints());
@@ -9199,9 +9904,9 @@ var plugin = {
             if (typeof value === "string" && SAFE_ERROR_LABELS.has(value))
               failure[key] = value;
           }
-          const status = httpStatus(error?.status ?? error?.statusCode ?? error?.http?.status ?? error?.reason?.http?.status ?? error?.response?.status);
-          if (status !== void 0)
-            failure.status = status;
+          const status2 = httpStatus(error?.status ?? error?.statusCode ?? error?.http?.status ?? error?.reason?.http?.status ?? error?.response?.status);
+          if (status2 !== void 0)
+            failure.status = status2;
           const causeStatus = httpStatus(error?.cause?.status ?? error?.cause?.statusCode ?? error?.cause?.http?.status ?? error?.cause?.response?.status);
           if (causeStatus !== void 0)
             failure.causeStatus = causeStatus;
@@ -9271,9 +9976,9 @@ var plugin = {
         if (!entry.mismatch && entry.modelID) {
           entry.mismatch = classifyVerificationMismatch({ id: entry.modelID }, entry.matches?.[0] ?? null, entry.decision ?? null);
         }
-        const record2 = await store.saveVerification(input.ref, entry);
-        emitRpcEvent?.("verificationUpdated", { ref: input.ref, checkedAt: record2.checkedAt });
-        return { ok: true, record: record2 };
+        const record3 = await store.saveVerification(input.ref, entry);
+        emitRpcEvent?.("verificationUpdated", { ref: input.ref, checkedAt: record3.checkedAt });
+        return { ok: true, record: record3 };
       },
       async verificationImport(input) {
         const result = await store.importVerifications(input.records);
@@ -9318,7 +10023,7 @@ var plugin = {
         const prev = await store.getSettings();
         const next = await store.updateSettings(input);
         service.syncSettingsCache(next);
-        if (prev.universalReasoningEfforts !== next.universalReasoningEfforts || prev.displayStyle !== next.displayStyle || JSON.stringify(prev.providerDiscoverOverrides) !== JSON.stringify(next.providerDiscoverOverrides)) {
+        if (prev.universalReasoningEfforts !== next.universalReasoningEfforts || prev.displayStyle !== next.displayStyle || JSON.stringify(prev.providerDiscoverOverrides) !== JSON.stringify(next.providerDiscoverOverrides) || JSON.stringify(prev.limitOverrides ?? {}) !== JSON.stringify(next.limitOverrides ?? {})) {
           await service.reloadHost();
           emitRpcEvent?.("providersUpdated", { updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
         }
@@ -9337,6 +10042,7 @@ var plugin = {
     }
     return async () => {
       lifetime.abort();
+      await cliHook?.dispose?.();
       await service.dispose();
     };
   }
