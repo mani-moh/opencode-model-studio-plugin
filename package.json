@@ -1,6 +1,6 @@
 {
   "name": "opencode-model-studio-plugin",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": false,
   "description": "Model Studio for OpenCode: model exploration, provider management, endpoint controls, and manual model verification.",
   "type": "module",
