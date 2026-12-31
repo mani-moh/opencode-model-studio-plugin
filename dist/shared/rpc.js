@@ -17,6 +17,66 @@ function define(definition) {
   return definition;
 }
 
+// src/shared/web-tasks.ts
+var webApps = [
+  { site: "gemini", label: "Gemini app", url: "https://gemini.google.com/app", termsURL: "https://support.google.com/gemini/answer/16275805", mode: "connector", automationPolicy: "experimental-submit" },
+  { site: "muse", label: "Meta Muse", url: "https://muse.ai/", termsURL: "https://platform.muse.ai/terms", mode: "connector", automationPolicy: "experimental-submit" },
+  { site: "aistudio", label: "Google AI Studio", url: "https://aistudio.google.com/", termsURL: "https://ai.google.dev/gemini-api/terms", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "chatgpt", label: "ChatGPT", url: "https://chatgpt.com/", termsURL: "https://openai.com/policies/terms-of-use", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "claude", label: "Claude", url: "https://claude.ai/new", termsURL: "https://www.anthropic.com/legal/consumer-terms", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "perplexity", label: "Perplexity", url: "https://www.perplexity.ai/", termsURL: "https://www.perplexity.ai/hub/legal/terms-of-service", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "poe", label: "Poe", url: "https://poe.com/", termsURL: "https://poe.com/terms_of_use", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "copilot", label: "Microsoft Copilot", url: "https://copilot.microsoft.com/", termsURL: "https://www.microsoft.com/servicesagreement", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "huggingface", label: "HuggingChat", url: "https://huggingface.co/chat/", termsURL: "https://huggingface.co/terms-of-service", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "grok", label: "Grok", url: "https://grok.com/", termsURL: "https://x.ai/legal/terms-of-service", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "deepseek", label: "DeepSeek", url: "https://chat.deepseek.com/", termsURL: "https://cdn.deepseek.com/policies/en-US/deepseek-terms-of-use.html", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "mistral", label: "Le Chat", url: "https://chat.mistral.ai/chat", termsURL: "https://mistral.ai/terms", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "qwen", label: "Qwen Chat", url: "https://chat.qwen.ai/", termsURL: "https://qwen.ai/terms", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "notebooklm", label: "NotebookLM", url: "https://notebooklm.google.com/", termsURL: "https://policies.google.com/terms", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "you", label: "You.com", url: "https://you.com/", termsURL: "https://you.com/legal/terms-of-service", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "phind", label: "Phind", url: "https://www.phind.com/", termsURL: "https://www.phind.com/terms", mode: "manual", automationPolicy: "experimental-submit" },
+  { site: "other", label: "Other site (open manually)", url: "", termsURL: "", mode: "manual", automationPolicy: "manual-only" }
+];
+var textLimit = 64e3;
+var body = { type: "string", maxLength: textLimit, minLength: 1 };
+var context = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    summary: body,
+    constraints: body,
+    expectedOutput: body,
+    excerpts: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "object", additionalProperties: false, properties: { path: { type: "string", maxLength: 256, minLength: 1 }, text: body }, required: ["path", "text"] }
+    }
+  }
+};
+var fields = {
+  site: { type: "string", enum: webApps.map((app) => app.site) },
+  title: { type: "string", maxLength: 120, minLength: 1 },
+  prompt: body,
+  id: { type: "string", maxLength: 36, minLength: 1 }
+};
+var webTaskInput = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["list", "create", "answer", "delete", "approve", "revoke", "accept", "discard", "handoff", "automation"] },
+    ...fields,
+    answer: body,
+    proposalID: fields.id,
+    context,
+    automation: { type: "string", enum: ["off", "assist", "experimental-submit"] }
+  },
+  required: ["action"],
+  additionalProperties: false
+};
+var agentTaskInput = {
+  ...webTaskInput,
+  properties: { action: { type: "string", enum: ["list", "create", "read", "handoff"] }, ...fields, context, automation: { type: "string", enum: ["off", "assist", "experimental-submit"] } }
+};
+
 // src/shared/quick-test.ts
 var ERROR_LABELS = [
   "Error",
@@ -128,11 +188,25 @@ var StudioRpc = rpc_exports.define({
     },
     analysis: rpc.methods.analysis,
     connectAnalysis: rpc.methods.connectAnalysis,
+    verificationRoute: {
+      input: { type: "object", properties: { providerID: { type: "string" }, modelID: { type: "string" }, variant: { type: "string" } }, required: ["providerID", "modelID"], additionalProperties: false },
+      output: { type: "object" }
+    },
+    verificationCancel: {
+      input: { type: "object", properties: { requestID: { type: "string", maxLength: 80 } }, required: ["requestID"], additionalProperties: false },
+      output: { type: "object" }
+    },
+    publicEvidence: {
+      input: { type: "object", properties: { host: { type: "string", maxLength: 253 }, free: { type: "boolean" } }, additionalProperties: false },
+      output: { type: "object" }
+    },
     generateText: {
       input: {
         ...rpc.methods.generateText.input,
         properties: {
           ...rpc.methods.generateText.input.properties,
+          prompt: { type: "string", maxLength: 33e3 },
+          verification: { type: "object", properties: { probe: { type: "string", enum: ["fingerprint", "capability", "style", "protocol", "tokenizer", "cache", "tool", "structured", "image", "context"] }, routeFingerprint: { type: "string", maxLength: 64 }, requestID: { type: "string", maxLength: 80 } }, required: ["probe", "routeFingerprint"], additionalProperties: false },
           maxOutputTokens: { type: "integer", minimum: 1, maximum: 32 }
         }
       },
@@ -144,7 +218,7 @@ var StudioRpc = rpc_exports.define({
         properties: {
           providerID: { type: "string", minLength: 1, maxLength: 128 },
           modelID: { type: "string", minLength: 1, maxLength: 1024 },
-          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"] }
+          mode: { type: "string", enum: ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "codex-acp", "claude-cli"] }
         },
         required: ["providerID", "modelID", "mode"],
         additionalProperties: false
@@ -421,6 +495,7 @@ var StudioRpc = rpc_exports.define({
       },
       output: { type: "object" }
     },
+    webTasks: { input: webTaskInput, output: { type: "object" } },
     quickTestList: {
       input: { type: "object", properties: {}, additionalProperties: false },
       output: { type: "object" }

@@ -1,4 +1,4 @@
-import type { CatalogModel, VerificationMatch, VerificationMismatch } from "./types.js";
+import type { CatalogModel, VerificationMatch, VerificationMismatch, VerificationRecord, VerificationMethod, VerificationEvidence } from "./types.js";
 export declare function isConfigZeroUnverified(model: Pick<CatalogModel, "id" | "price">): boolean;
 /**
  * Only treats models as confirmed free when the provider API explicitly reports
@@ -6,9 +6,23 @@ export declare function isConfigZeroUnverified(model: Pick<CatalogModel, "id" | 
  * `-free` tier suffix. Config/discovery `$0` defaults are excluded.
  */
 export declare function isConfirmedFreeModel(model: Pick<CatalogModel, "id" | "price">): boolean;
+export declare function normalizedSlug(value: string | null | undefined): string;
+export declare function validSamples(value: unknown): value is NonNullable<VerificationEvidence['samples']>;
 export declare function extractModelFamily(value: string | null | undefined): string | null;
 export declare function classifyVerificationMismatch(model: {
     readonly id: string;
     readonly name?: string;
     readonly metadata?: Record<string, unknown> | null;
-}, topMatch: VerificationMatch | null | undefined, decision: string | null | undefined): VerificationMismatch;
+}, topMatch: VerificationMatch | null | undefined, decision: string | null | undefined, covered?: boolean): VerificationMismatch;
+/** A detector score is conditional on the bank. Require independent corroboration for green. */
+export declare function verificationVerdict(record: VerificationRecord): {
+    kind: "exact" | "mismatch" | "failed" | "unavailable" | "family" | "ambiguous" | "insufficient" | "downgrade" | "inconsistent" | "degraded";
+    label: "Strong exact match" | "Family match only" | "Ambiguous versions" | "Reference unavailable" | "Insufficient evidence" | "Possible downgrade" | "Inconsistent rounds" | "Cross-family mismatch" | "Capability discrepancy" | "Verification failed";
+    tone: "warn" | "success" | "danger";
+};
+/** Upper bound on probe dispatches including retries, and indicative token budgets. */
+export declare function verificationBudget(method: VerificationMethod, contextChars?: number): {
+    requests: 0 | 1 | 3 | 12 | 6 | 8 | 5 | 4 | 50;
+    inputTokens: number;
+    outputTokens: 0 | 256 | 768 | 16640 | 45056 | 16384 | 20480 | 3072 | 4096;
+};

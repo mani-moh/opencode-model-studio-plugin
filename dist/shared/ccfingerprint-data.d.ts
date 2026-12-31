@@ -1,4 +1,5 @@
 export interface CcfpCheckRule {
+    readonly all?: readonly (readonly string[])[];
     readonly any?: readonly string[];
     readonly month?: string;
     readonly numeric?: number;

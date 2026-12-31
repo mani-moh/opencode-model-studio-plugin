@@ -76,6 +76,16 @@ export declare class StudioStore {
         readonly apiKeys: ProviderApiKeySummary[];
         readonly activeKeyValue: string | null;
     }>;
+    /**
+     * Adopt the credential currently used by OpenCode without requiring the user
+     * to re-enter it. This keeps the provider editor and the host credential
+     * store in sync while preserving any previously named keys.
+     */
+    ensureProviderKey(providerID: string, apiKey: string, label?: string): Promise<{
+        readonly activeApiKeyId: string | null;
+        readonly keyRotation: ProviderKeyRotationMode;
+        readonly apiKeys: ProviderApiKeySummary[];
+    }>;
     importProviderKeys(providerID: string, entries: ReadonlyArray<{
         readonly label: string;
         readonly apiKey: string;

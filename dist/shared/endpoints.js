@@ -1,19 +1,22 @@
 export const CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 export const RESPONSES_PACKAGE = `${CHAT_PACKAGE}/responses`;
 export const CODEX_CLI_PACKAGE = "aisdk:@hermes-model-studio/codex-cli";
+export const CODEX_ACP_PACKAGE = "aisdk:@hermes-model-studio/codex-acp";
 export const CLAUDE_CLI_PACKAGE = "aisdk:@hermes-model-studio/claude-cli";
 export function isEndpointMode(value) {
-    return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages" || value === "codex-cli" || value === "claude-cli";
+    return value === "auto" || value === "provider-default" || value === "responses" || value === "chat-completions" || value === "anthropic-messages" || value === "codex-cli" || value === "codex-acp" || value === "claude-cli";
 }
 export function isCliEndpointMode(value) {
-    return value === "codex-cli" || value === "claude-cli";
+    return value === "codex-cli" || value === "codex-acp" || value === "claude-cli";
 }
 export function cliEndpointPackage(mode) {
-    return mode === "codex-cli" ? CODEX_CLI_PACKAGE : CLAUDE_CLI_PACKAGE;
+    return mode === "codex-cli" ? CODEX_CLI_PACKAGE : mode === "codex-acp" ? CODEX_ACP_PACKAGE : CLAUDE_CLI_PACKAGE;
 }
 export function packageCliMode(pkg) {
     if (pkg === CODEX_CLI_PACKAGE)
         return "codex-cli";
+    if (pkg === CODEX_ACP_PACKAGE)
+        return "codex-acp";
     if (pkg === CLAUDE_CLI_PACKAGE)
         return "claude-cli";
     return undefined;

@@ -4,7 +4,7 @@ import { DEFAULT_BENCHMARK, benchmarkRatings, capabilities, formatBenchmarkLabel
 import { classifyProviderHealth } from "../../shared/provider-status.js";
 import type { EnrichedModel, VerificationMethod } from "../../shared/types.js";
 import { isCliEndpointMode, type ModelEndpointMode } from "../../shared/endpoints.js";
-import { isConfigZeroUnverified } from "../../shared/verification.js";
+import { isConfigZeroUnverified,verificationVerdict } from "../../shared/verification.js";
 import { stringArray, verificationMatches } from "../../shared/verification-arrays.js";
 import { selectModelInComposer } from "../services/selection.js";
 import { formatCount, formatPrice, formatRelativeTime, type StudioClientState } from "../services/studioStore.js";
@@ -45,7 +45,7 @@ export function ModelInspector(props: {
   });
   const endpoint = createMemo(() => resolvedEndpoint() ?? props.model.endpoint ??
     props.store.enrichedModels().find(m => m.providerID === props.model.providerID && m.id === props.model.id)?.endpoint);
-  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : protocol === "codex-cli" ? "Codex CLI" : protocol === "claude-cli" ? "Claude Code CLI" : "Unknown";
+  const endpointName = (protocol: string | null | undefined) => protocol === "responses" ? "Responses" : protocol === "chat-completions" ? "Chat Completions" : protocol === "anthropic-messages" ? "Anthropic Messages" : protocol === "codex-cli" ? "Codex CLI" : protocol === "codex-acp" ? "Codex ACP" : protocol === "claude-cli" ? "Claude Code CLI" : "Unknown";
 
   const ref = () => modelRef(props.model);
   const hidden = () => props.store.settings().hiddenModelRefs?.includes(ref()) ?? false;
@@ -251,17 +251,9 @@ export function ModelInspector(props: {
         method,
       );
       if (rec) {
-        const isMismatch = rec.mismatch === "mismatch" || rec.style?.decision === "mismatch";
-        props.ctx.toast.show({
-          variant: isMismatch ? "error" : "success",
-          title: isMismatch ? "Possible model mismatch" : "Model check finished",
-          description:
-            rec.label && rec.probability != null
-              ? `Dubias: ${rec.label} (${Math.round(rec.probability * 100)}%)${rec.style?.topDisplayName ? ` · Style: ${rec.style.topDisplayName} (${Math.round((rec.style.topSimilarity ?? 0) * 100)}%)` : ""}`
-              : rec.style?.topDisplayName
-                ? `Style: ${rec.style.topDisplayName} (${Math.round((rec.style.topSimilarity ?? 0) * 100)}%, ${rec.style.decision})`
-                : `${props.model.providerID}/${props.model.id} checked (${rec.decision ?? "done"}).`,
-        });
+        const verdict = verificationVerdict(rec);
+        props.ctx.toast.show({variant:verdict.tone === 'danger' ? 'error' : 'success',title:verdict.label,
+          description:rec.errorMessage ?? `Saved check for ${props.model.providerID}/${props.model.id}.`});
       }
     } catch (error: any) {
       props.ctx.toast.show({
@@ -293,7 +285,7 @@ export function ModelInspector(props: {
       provider: providerMeta() ?? null,
       verification: verification() ?? null,
     };
-    const text = JSON.stringify(payload, null, 2);
+    const text = JSON.stringify(payload, (key,value)=>key==='samples'?undefined:value, 2);
     return text.length > 63900 ? `${text.slice(0, 63900)}\n[Additional metadata omitted]` : text;
   };
 
@@ -503,7 +495,8 @@ export function ModelInspector(props: {
               </Show>
               <Show when={endpoint()?.editable}><option value="provider-default">Provider default</option></Show>
               <Show when={endpoint()?.supportsCli || isCliEndpointMode(endpoint()?.mode)}>
-                <option value="codex-cli" disabled={!endpoint()?.supportsCli}>Codex CLI (host)</option>
+                <option value="codex-cli" disabled={!endpoint()?.supportsCodexCli}>Codex CLI (direct Responses)</option>
+                <option value="codex-acp" disabled={!endpoint()?.supportsCodexAcp}>Codex ACP (tools + images)</option>
                 <option value="claude-cli" disabled={!endpoint()?.supportsCli}>Claude Code CLI (host)</option>
               </Show>
             </select>
@@ -519,10 +512,10 @@ export function ModelInspector(props: {
               : "Automatic keeps this provider’s own protocol."}
           </div>
           <Show when={endpoint()?.supportsCli}>
-            <div class="ms-muted">CLI routes use the host’s official CLI, account and quota. They support text only, without OpenCode tools or attachments. Provider pricing and token caps do not apply to CLI requests.</div>
-            <For each={["codex-cli", "claude-cli"] as const}>{(mode) => {
+            <div class="ms-muted">Codex routes send Responses traffic directly to the selected provider. Codex ACP also supports OpenCode tool handoff and common image attachments; it starts a fresh provider session for each model call. Claude Code routes currently accept text only.</div>
+            <For each={["codex-cli", "codex-acp", "claude-cli"] as const}>{(mode) => {
               const status = () => endpoint()?.cli?.[mode]?.status;
-              return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? "Signed in" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Sign in on the host" : "Sign-in status unknown"}</div>;
+               return <div class="ms-muted">{endpointName(mode)}: {status() === "ready" ? mode === "codex-cli" || mode === "codex-acp" ? "Ready for direct provider routing" : "Ready" : status() === "unavailable" ? "Not installed on host PATH" : status() === "unauthenticated" ? "Proxy/provider credential unavailable" : "Availability unknown"}</div>;
             }}</For>
           </Show>
           <Show when={endpointError()}><div class="ms-alert ms-alert-danger" role="alert">{endpointError()}</div></Show>
@@ -553,7 +546,7 @@ export function ModelInspector(props: {
             </div>
           </Show>
 
-          <Show when={verification()?.mismatch === "mismatch"}>
+          <Show when={verification() && verificationVerdict(verification()!).kind === "mismatch"}>
             <div class="ms-alert ms-alert-danger">
               Advertised as <strong>{props.model.id}</strong>, but Dubias sampled outputs match{" "}
               <strong>{verification()!.label}</strong> ({Math.round((verification()!.probability ?? 0) * 100)}%).
@@ -609,17 +602,17 @@ export function ModelInspector(props: {
               <For each={matches()}>
                 {(m, idx) => {
                   const pct = m.probability != null ? m.probability * 100 : 0;
-                  const isMismatchTop = idx() === 0 && verification()?.mismatch === "mismatch";
+                  const isMismatchTop = idx() === 0 && verification() && verificationVerdict(verification()!).kind === "mismatch";
                   return (
                     <div class="ms-prob-row">
                       <div class="ms-prob-label">
                         <span>{m.label}</span>
-                        <span style={{ "font-weight": 600 }}>{pct.toFixed(1)}%</span>
+                        <span style={{ "font-weight": 600 }}>{m.probability == null ? 'Rank only' : `${pct.toFixed(1)}%`}</span>
                       </div>
                       <div class="ms-prob-track">
                         <div
                           class="ms-prob-fill"
-                          data-top={idx() === 0 && !isMismatchTop ? "true" : undefined}
+                          data-top={idx() === 0 && verification() && verificationVerdict(verification()!).kind === 'exact' ? "true" : undefined}
                           data-mismatch={isMismatchTop ? "true" : undefined}
                           style={{ width: `${Math.max(2, Math.min(100, pct))}%` }}
                         />
@@ -633,13 +626,13 @@ export function ModelInspector(props: {
 
           <Show when={!verification() && !progress()}>
             <div style={{ "font-size": "12px", color: "var(--ms-muted)" }}>
-              Not checked yet. Runs 3 stateless numeric probes without altering your chat.
+              Not checked yet. Verification runs separately from your chat.
             </div>
           </Show>
 
           <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
             <span style={{ "font-size": "11px", color: "var(--ms-faint)" }}>
-              {verification() ? `Checked ${formatRelativeTime(verification()!.checkedAt)}` : "Dubias (83) + CCFP (47)"}
+              {verification() ? `Checked ${formatRelativeTime(verification()!.checkedAt)}` : "Dubias + CCFingerprint"}
             </span>
             <div style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}>
               <button
@@ -719,6 +712,7 @@ export function ModelInspector(props: {
             <span class="ms-kv-k">Max output tokens</span>
             <span class="ms-kv-v">{formatCount(props.model.limit.output)}</span>
           </div>
+          <LimitEditor store={props.store} providerID={props.model.providerID} label={props.model.providerID} />
           <LimitEditor store={props.store} providerID={props.model.providerID} modelID={props.model.id} label={`${props.model.providerID}/${props.model.id}`} />
           <div class="ms-kv">
             <span class="ms-kv-k">Capabilities</span>

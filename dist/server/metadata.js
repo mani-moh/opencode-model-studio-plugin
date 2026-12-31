@@ -185,14 +185,14 @@ function slimMetadata(remote) {
     }
     return slim;
 }
-export function normalizeModel(model, provider, remote, secrets = [], options = {}) {
+export function modelPrice(model, remote) {
     const pricing = remote?.pricing;
     let input = null;
     let output = null;
     let currency = null;
     let source = "Not reported";
     if (pricing && typeof pricing === "object") {
-        const reported = [pricing.currency, pricing.billing_currency, remote.billing_currency].filter((value) => value != null);
+        const reported = [pricing.currency, pricing.billing_currency, remote?.billing_currency].filter((value) => value != null);
         const codes = reported.map((value) => typeof value === "string" && /^[a-z]{3}$/i.test(value) && currencies.has(value.toUpperCase())
             ? value.toUpperCase()
             : null);
@@ -217,12 +217,22 @@ export function normalizeModel(model, provider, remote, secrets = [], options = 
             source = "Provider API (units not reported)";
         }
     }
+    else if (remote && (remote.input_cost !== undefined || remote.output_cost !== undefined)) {
+        input = number(remote.input_cost);
+        output = number(remote.output_cost);
+        currency = remote.billing_currency == null || remote.billing_currency === "USD" ? "USD" : null;
+        source = "Provider API";
+    }
     else if (model.cost?.length) {
         input = number(model.cost[0].input);
         output = number(model.cost[0].output);
         currency = "USD";
         source = "OpenCode catalog/config";
     }
+    return { input, output, currency, source };
+}
+export function normalizeModel(model, provider, remote, secrets = [], options = {}) {
+    const { input, output, currency, source } = modelPrice(model, remote);
     const api = readLimits(remote);
     const catalog = readLimits({ limit: model.limit });
     const tier = tierBudget(model.modelID ?? model.id, model.providerID, provider.settings?.baseURL);

@@ -1,6 +1,6 @@
 {
   "name": "opencode-model-studio-plugin",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": false,
   "description": "Model Studio for OpenCode: model exploration, provider management, endpoint controls, and manual model verification.",
   "type": "module",
@@ -12,7 +12,7 @@
   },
   "scripts": {
     "build:jsonc": "esbuild node_modules/jsonc-parser/lib/esm/main.js --bundle --format=esm --platform=node --outfile=dist/server/jsonc.js",
-    "build:server": "tsc -p tsconfig.server.json && npm run build:jsonc && esbuild dist/server/index.js --bundle --format=esm --platform=node --outfile=dist/server/plugin.mjs",
+    "build:server": "tsc -p tsconfig.server.json && npm run build:jsonc && esbuild dist/server/index.js --bundle --format=esm --platform=node --outfile=dist/server/plugin.mjs && node -e \"require('node:fs').copyFileSync(require.resolve('@agentclientprotocol/codex-acp'),'dist/server/codex-acp.mjs')\"",
     "build:rpc": "esbuild src/shared/rpc.ts --bundle --format=esm --platform=node --outfile=dist/shared/rpc.js",
     "build:gui": "vite build",
     "build:opencode:embed": "node scripts/build-opencode-embed.mjs",
@@ -22,7 +22,11 @@
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.gui.json --noEmit"
   },
   "dependencies": {
-    "jsonc-parser": "^3.3.1"
+    "@agentclientprotocol/codex-acp": "2.18.0",
+    "@agentclientprotocol/sdk": "2.16.1",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "jsonc-parser": "^3.3.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@opencode/plugin": "2.6.7",

@@ -60,7 +60,7 @@ function isGenericAlias(modelId) {
     const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
     return GENERIC_ALIAS.test(base);
 }
-function normalizedSlug(value) {
+export function normalizedSlug(value) {
     if (!value)
         return "";
     const cleaned = value
@@ -69,7 +69,13 @@ function normalizedSlug(value) {
         .replace(/^~/, "")
         .replace(/(:free|-free)$/i, "");
     const slash = cleaned.lastIndexOf("/");
-    return (slash >= 0 ? cleaned.slice(slash + 1) : cleaned).replace(/[^a-z0-9]+/g, "");
+    return (slash >= 0 ? cleaned.slice(slash + 1) : cleaned).replace(/[^a-z0-9]+/g, "-");
+}
+export function validSamples(value) {
+    return Array.isArray(value) && value.length > 0 && value.length <= 3 && value.every(s => Number.isInteger(s?.expected_count) && s.expected_count >= 292 && s.expected_count <= 332 &&
+        Array.isArray(s.numbers) && s.numbers.length >= Math.ceil(s.expected_count * .55) && s.numbers.length <= 512 &&
+        s.numbers.every((n) => Number.isInteger(n) && n >= 1 && n <= 355)) &&
+        new Set(value.map(s => s.expected_count)).size === value.length && new Set(value.map(s => s.numbers.join(','))).size === value.length;
 }
 export function extractModelFamily(value) {
     if (!value)
@@ -80,11 +86,13 @@ export function extractModelFamily(value) {
     }
     return null;
 }
-export function classifyVerificationMismatch(model, topMatch, decision) {
+export function classifyVerificationMismatch(model, topMatch, decision, covered) {
     if (decision === "not_model" || decision === "failed" || decision === "unscorable") {
         return "unknown";
     }
-    if (!topMatch || topMatch.probability == null || !Number.isFinite(topMatch.probability) || topMatch.probability < 0.5) {
+    if (covered === false)
+        return "unavailable";
+    if (decision === "partial" || !topMatch || topMatch.probability == null || !Number.isFinite(topMatch.probability) || topMatch.probability < 0.5 || topMatch.probability > 1) {
         return "low_confidence";
     }
     const canonical = typeof model.metadata?.canonical_slug === "string" ? model.metadata.canonical_slug : "";
@@ -95,7 +103,7 @@ export function classifyVerificationMismatch(model, topMatch, decision) {
     // Direct slug match catches models whose family is newer than FAMILY_RULES.
     const advSlug = normalizedSlug(model.id);
     const detSlug = normalizedSlug(topMatch.model) || normalizedSlug(topMatch.label);
-    if (advSlug.length >= 4 && detSlug.length >= 4 && (advSlug === detSlug || advSlug.startsWith(detSlug) || detSlug.startsWith(advSlug))) {
+    if (advSlug.length >= 4 && advSlug === detSlug && !topMatch.label.includes("/")) {
         return "match";
     }
     const advertisedFamily = extractModelFamily(advertisedRaw);
@@ -106,7 +114,68 @@ export function classifyVerificationMismatch(model, topMatch, decision) {
         return "unknown";
     }
     if (advertisedFamily === detectedFamily) {
-        return "match";
+        return "family";
     }
     return topMatch.probability >= 0.65 ? "mismatch" : "low_confidence";
+}
+const verdicts = {
+    exact: ["Strong exact match", "success"], family: ["Family match only", "warn"],
+    ambiguous: ["Ambiguous versions", "warn"], unavailable: ["Reference unavailable", "warn"],
+    insufficient: ["Insufficient evidence", "warn"], downgrade: ["Possible downgrade", "warn"],
+    inconsistent: ["Inconsistent rounds", "warn"], mismatch: ["Cross-family mismatch", "danger"],
+    degraded: ["Capability discrepancy", "warn"], failed: ["Verification failed", "danger"],
+};
+function verdict(kind) {
+    const [label, tone] = verdicts[kind];
+    return { kind, label, tone };
+}
+/** A detector score is conditional on the bank. Require independent corroboration for green. */
+export function verificationVerdict(record) {
+    const { evidence, matches, decision, ccfp } = record;
+    if (decision === "failed" || record.lastErrorStage || (!record.label && ccfp?.decision === "failed"))
+        return verdict("failed");
+    if (evidence?.covered === false)
+        return verdict("unavailable");
+    if (!evidence?.covered || evidence.valid !== 3 || record.staleDetector || decision === "partial" || !matches?.[0] ||
+        !/^[a-f0-9]{64}$/.test(evidence.sha256) || !Number.isFinite(Date.parse(evidence.bankDate)) || !evidence.bankSize)
+        return verdict("insufficient");
+    const top = matches[0];
+    if (!record.modelID || typeof top.label !== 'string' || typeof top.model !== 'string' || evidence.rescored)
+        return verdict('insufficient');
+    const classification = classifyVerificationMismatch({ id: record.modelID }, top, decision);
+    const second = evidence.secondLabel;
+    if (second && second !== top.label)
+        return verdict("inconsistent");
+    if (classification === "unknown" || classification === "low_confidence")
+        return verdict("insufficient");
+    const repeated = second === top.label && (evidence.secondProbability ?? 0) >= .8;
+    const strong = (top.probability ?? 0) >= .8;
+    if (classification === "mismatch")
+        return verdict(repeated && strong ? "mismatch" : "insufficient");
+    if (classification === 'family' && repeated && strong && ccfp?.decision === 'degraded')
+        return verdict('downgrade');
+    if (ccfp?.decision === "degraded" || ccfp?.decision === "mismatch")
+        return verdict("degraded");
+    if (classification === "family") {
+        if (top.label.includes("/") || normalizedSlug(matches[1]?.model) === normalizedSlug(record.modelID))
+            return verdict("ambiguous");
+        return verdict("family");
+    }
+    if (!strong || (second && !repeated) || (Array.isArray(record.audit?.checks) && record.audit.checks.some(c => c?.status === "fail")))
+        return verdict("ambiguous");
+    if (ccfp?.decision === "failed" || ccfp?.decision === "unknown")
+        return verdict("family");
+    const complete = ccfp?.decision === "match" && ccfp.probesAnswered === ccfp.probesTotal && ccfp.probesTotal >= 8 &&
+        ccfp.capabilityPassed >= 3 && ccfp.knowledgePassed >= 2 && !!ccfp.claimedIdentity && ccfp.claimedIdentity === ccfp.declaredIdentity;
+    return verdict(record.provenance?.route && (repeated || complete) ? "exact" : "family");
+}
+/** Upper bound on probe dispatches including retries, and indicative token budgets. */
+export function verificationBudget(method, contextChars = 8192) {
+    const chars = Math.min(32000, Math.max(1024, Math.trunc(contextChars) || 8192));
+    const [requests, inputTokens, outputTokens] = {
+        quick: [3, 300, 768], both: [12, 3500, 16640], deep: [50, 16000, 45056],
+        context: [1, Math.ceil(chars / 2) + 100, 256], rescore: [0, 0, 0], resume: [4, 2400, 16384],
+        dubias: [5, 3000, 20480], style: [6, 3000, 3072], ccfp: [8, 1800, 4096],
+    }[method];
+    return { requests, inputTokens, outputTokens };
 }

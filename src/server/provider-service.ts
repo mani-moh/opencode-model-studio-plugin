@@ -1,5 +1,5 @@
 import { applyCatalogLimits, cappedLimits, overrideLimits, readLimits, tierBudget, type ModelLimits } from "./model-limits.js";
-import { createCliStatusReader } from "./cli-provider.js";
+import { createCliStatusReader, resolveProviderSecret } from "./cli-provider.js";
 import { createHash } from "node:crypto";
 import { reconcileInventory, type ModelInventory } from "./inventory-reconciliation.js";
 import { cliEndpointPackage, isCliEndpointMode, isEndpointMode, packageCliMode, packageProtocol, protocolPackage, type ModelEndpointMode, type ModelEndpointInfo } from "../shared/endpoints.js";
@@ -34,7 +34,7 @@ import {
 import {
   applyNativeModel,
   applyUniversalVariants,
-  cachedRegistryLinks,
+  cachedRegistryLinks, cachedModelRegistry, getLookup, resolveMetadata,
   clearModelsDevCache,
   discoverAndEnrich,
   fetchEndpointModelsAndMeta,
@@ -178,6 +178,7 @@ export function createProviderService(
 ) {
   const readCliStatus = createCliStatusReader();
   const inventory = new Map<string, InventoryEntry>();
+  const withdrawnHostRefs = new Set<string>();
   const metadataCache = new Map<string, CachedProviderMeta>();
   const inventoryCachePath = path.join(
     process.env.XDG_CACHE_HOME || path.join(os.homedir() || os.tmpdir(), ".cache"),
@@ -293,7 +294,34 @@ export function createProviderService(
   let cachedDiscoverOverrides: Record<string, boolean> = {};
   let cachedLimitOverrides: Record<string, import("../shared/types.js").TokenLimits> = {};
   let cachedModelEndpoints: Record<string, ModelEndpointMode> = {};
+  const registryPrices = new Set<string>();
+  const registryLimits = new Set<string>();
+  const remoteSources = new Map<string, string>();
   const configuredLimits = new Map<string, ModelLimits>();
+  // Host drafts can already include 200k/32k defaults. Read only explicit limit fields
+  // from the source config so synthesized values never mask real model metadata.
+  const fileLimits = new Map<string, ModelLimits>();
+  async function loadConfiguredLimits() {
+    const { globalProviders, projectProviders } = await readAllConfiguredProviders();
+    fileLimits.clear();
+    for (const providers of [globalProviders, projectProviders]) {
+      for (const [id, provider] of Object.entries(providers)) {
+        if (!isRecord(provider?.models)) continue;
+        for (const [modelID, model] of Object.entries(provider.models)) {
+          const ref = JSON.stringify([id, modelID]);
+          fileLimits.set(ref, { ...fileLimits.get(ref), ...readLimits(model) });
+        }
+      }
+    }
+  }
+
+  function explicitLimits(ref: string, raw: unknown): ModelLimits {
+    const explicit = fileLimits.get(ref);
+    if (explicit) return explicit;
+    const parsed = readLimits(raw);
+    if (parsed.context === 200000 && parsed.output === 32000) return parsed.input ? { input: parsed.input } : {};
+    return parsed;
+  }
   const configuredModelPackages = new Map<string, string>();
 
   function endpointInfo(model: RawModelLike, providerPackage: string | undefined, configuredPackage?: string): ModelEndpointInfo {
@@ -306,14 +334,16 @@ export function createProviderService(
     const detected = hint === "responses" || hint === "chat-completions" ? hint : null;
     const selectedCli = packageCliMode(model.package);
     const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
+    const supportsCli = cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
+      (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text"));
+    const supportsCodexCli = supportsCli && packageProtocol(providerPackage) === "responses";
     return {
       mode,
       effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
       detected,
       source: mode !== "auto" ? "manual" : configuredPackage ? "configured" : detected ? "metadata" : "provider",
       editable: packageProtocol(providerPackage) !== undefined && packageProtocol(originalPackage) !== undefined,
-      supportsCli: cliHookAvailable && (model.type === undefined || model.type === "chat" || model.type === "language" || model.type === "text") &&
-        (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text")),
+      supportsCli, supportsCodexCli, supportsCodexAcp: supportsCodexCli,
     };
   }
 
@@ -357,6 +387,9 @@ export function createProviderService(
       const info = model && provider ? endpointInfo(model, provider.package) : undefined;
       if (isCliEndpointMode(input.mode) && !info?.supportsCli) {
         return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
+      }
+      if ((input.mode === "codex-cli" || input.mode === "codex-acp") && !(input.mode === "codex-cli" ? info?.supportsCodexCli : info?.supportsCodexAcp)) {
+        return { ok: false, message: "Codex routes require a provider configured for the OpenAI Responses API. Chat Completions providers are rejected to prevent protocol translation and provider-client mismatches." };
       }
       const restore = input.mode === "auto" && isCliEndpointMode(info?.mode);
       if (!model || !provider || !(isCliEndpointMode(input.mode) || restore || info?.editable) || !host.model?.reload) {
@@ -497,6 +530,13 @@ export function createProviderService(
         return;
       }
       configuredLimits.clear();
+      const hostModels = typeof editor.models?.list === "function" ? editor.models.list() : [];
+      for (const model of hostModels) {
+        const missing = metadataCache.get(model.providerID)?.history?.missing;
+        if (!missing || !missing.has(fingerprint(model.modelID ?? model.id))) continue;
+        withdrawnHostRefs.add(JSON.stringify([model.providerID, model.id]));
+        editor.models.update(model.providerID, model.id, (draft: Record<string, unknown>) => { draft.enabled = false; });
+      }
       for (const [id, entry] of inventory) {
         // A persisted cache has not yet been checked against this connection.
         if (entry.fingerprint && !entry.credential) continue;
@@ -518,11 +558,14 @@ export function createProviderService(
         }
         const ids = new Set<string>();
         for (const model of entry.models) {
+          const ref = JSON.stringify([id, model.id]);
+          const wasWithdrawn = withdrawnHostRefs.delete(ref);
           editor.models.update(id, model.id, (draft: Record<string, unknown>) => {
             const original = draft.limit;
-            const explicit = readLimits({ limit: original });
+            const explicit = explicitLimits(JSON.stringify([id, model.id]), { limit: original });
             if (original) configuredLimits.set(JSON.stringify([id, model.id]), explicit);
             applyNativeModel(draft, model);
+            if (wasWithdrawn) draft.enabled = true;
             // Pre-versioned inventories have no trustworthy limit provenance. Keep
             // offline model identities, but defer their limits to the normal refresh.
             const tier = tierBudget(model.upstreamID ?? model.id, id, entry.baseURL);
@@ -533,6 +576,12 @@ export function createProviderService(
             }
           });
           ids.add(model.id);
+        }
+        for (const model of entry.missing ?? []) {
+          const ref = JSON.stringify([id, model.id]);
+          withdrawnHostRefs.add(ref);
+          editor.models.update(id, model.id, (draft: Record<string, unknown>) => { draft.enabled = false; });
+          if (model.upstreamID) editor.models.update(id, model.upstreamID, (draft: Record<string, unknown>) => { draft.enabled = false; });
         }
         next.set(id, ids);
       }
@@ -601,6 +650,9 @@ export function createProviderService(
       }
 
       configuredModelPackages.clear();
+      registryPrices.clear();
+      registryLimits.clear();
+      const registry = cachedModelRegistry();
       for (const model of editor.list()) {
         const record = editor.provider.get(model.providerID);
         const providerPackage = record?.provider?.package;
@@ -608,8 +660,39 @@ export function createProviderService(
         const configuredPackage = raw?.package ?? (model.package !== providerPackage ? model.package : undefined);
         const ref = JSON.stringify([model.providerID, model.id]);
         if (!injected.get(model.providerID)?.has(model.id)) {
-          if (raw?.limit) configuredLimits.set(ref, readLimits(raw));
+          if (raw?.limit || fileLimits.has(ref)) configuredLimits.set(ref, explicitLimits(ref, raw));
           else configuredLimits.delete(ref);
+        }
+        if (packageProtocol(providerPackage)) {
+          const provider = record.provider;
+          const url = stringSetting(provider.settings, "baseURL") ?? "";
+          const upstream = model.modelID ?? model.id;
+          const source = sourceOf(url, providerPackage, provider.integrationID ?? model.providerID);
+          const cached = metadataCache.get(model.providerID);
+          const remote = remoteSources.get(model.providerID) === source ? cached?.result.models?.get(upstream) : undefined;
+          const { limits, cost, reported } = resolveMetadata(registry, model.providerID, url, remote ?? { id: upstream });
+          const configured = configuredLimits.get(ref);
+          const injectedModel = injected.get(model.providerID)?.has(model.id);
+          const current = readLimits(model);
+          const defaults = !model.limit || (current.context === 200000 && current.output === 32000) ||
+            (current.context === 128000 && current.output === 4096);
+          const canFill = !injectedModel || defaults || !!remote;
+          const fillCost = cost.length && (!model.cost?.length || (reported && !raw?.cost?.length));
+          if (canFill && Object.keys(limits).length || fillCost) editor.update(model.providerID, model.id, (draft: any) => {
+            if (canFill && Object.keys(limits).length) {
+              const merged = { ...current, ...limits, ...configured };
+              if (merged.context) {
+                if (merged.output) merged.output = Math.min(merged.output, merged.context);
+                if (merged.input) merged.input = Math.min(merged.input, merged.context);
+              }
+              draft.limit = { ...draft.limit, ...merged };
+              if (limits.context && !configured?.context && !readLimits(remote).context) registryLimits.add(ref);
+            }
+            if (fillCost) {
+              draft.cost = cost;
+              if (!reported) registryPrices.add(ref);
+            }
+          });
         }
         const tier = tierBudget(model.modelID ?? model.id, model.providerID, record?.provider?.settings?.baseURL);
         if (tier) editor.update(model.providerID, model.id, (draft: any) => {
@@ -627,7 +710,7 @@ export function createProviderService(
           // A saved CLI preference must never silently fall back to HTTP after a host downgrade.
           const cliPackage = cliEndpointPackage(info.mode);
           editor.update(model.providerID, model.id, (draft: any) => {
-            if (info.supportsCli) draft.package = cliPackage;
+            if (info.mode === "claude-cli" ? info.supportsCli : info.supportsCodexCli) draft.package = cliPackage;
             else draft.enabled = false;
           });
           continue;
@@ -920,7 +1003,7 @@ export function createProviderService(
         throw new SafeError(`${target.id} uses an OAuth connection, which model discovery does not support`, "credential");
       }
     }
-    return { identity, ...(target.settingsKey ? { key: target.settingsKey } : {}) };
+    return { identity, ...(target.settingsKey ? { key: resolveProviderSecret(target.settingsKey) } : {}) };
   }
 
   function cacheDiscoveryMetadata(
@@ -1177,7 +1260,7 @@ export function createProviderService(
       const fact = facts.get(input.providerID);
       const approved = originOf(fact?.baseURL);
       if (approved === checked.url.origin) {
-        if (input.keyId) {
+        if (input.keyId && input.keyId !== "host-active") {
           const resolved = await store.resolveProviderKey(input.providerID, input.keyId);
           if (!resolved) return { ok: false, message: "Selected API key was not found." };
           apiKey = resolved;
@@ -1845,14 +1928,15 @@ export function createProviderService(
     if (refresh) invalidateProvidersCache();
     const cached = providersCache;
     if (cached && Date.now() - cached.time < PROVIDERS_CACHE_TTL) return cached.result;
-    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings, savedKeys] = await Promise.all([
+    const [{ data: hostProviders }, { data: hostModels }, cfg, currentSettings] = await Promise.all([
       host.provider?.list() ?? Promise.resolve({ data: [] }),
       host.model?.list() ?? Promise.resolve({ data: [] }),
       readAllConfiguredProviders(),
       store.getSettings(),
-      store.listProviderKeys(),
     ]);
     syncSettingsCache(currentSettings);
+
+    const savedKeys = await store.listProviderKeys();
 
     const modelCounts = new Map<string, number>();
     for (const model of hostModels) {
@@ -1921,6 +2005,10 @@ export function createProviderService(
           (inv ? `Discovered ${inv.models.length} model(s)` : discoveryMode === "explicit" ? "Configured / static" : "Ready");
 
         const apiMode = packageProtocol(pkg);
+        // Merely listing providers must never persist host credentials in plugin storage.
+        const hostKey = !savedKeys[id]?.apiKeys.length && authSource !== "none" ? {
+          id: "host-active", active: true, label: "OpenCode active", maskedKey: "••••••", source: "settings" as const,
+        } : undefined;
         return {
           id,
           name,
@@ -1941,7 +2029,8 @@ export function createProviderService(
           ...(pending.has(id) ? { pending: true } : {}),
           ...(defaultProviderId === id ? { isDefaultModelProvider: true } : {}),
           routeFingerprint: createHash("sha256").update(JSON.stringify([baseURL, savedKeys[id]?.activeApiKeyId ?? authSource, pkg])).digest("hex").slice(0, 16),
-          ...(savedKeys[id]?.apiKeys.length || (savedKeys[id]?.keyRotation && savedKeys[id].keyRotation !== "manual")
+          ...(hostKey ? { apiKeys: [hostKey], activeApiKeyId: hostKey.id, keyRotation: savedKeys[id]?.keyRotation ?? "manual" } :
+            savedKeys[id]?.apiKeys.length || (savedKeys[id]?.keyRotation && savedKeys[id].keyRotation !== "manual")
             ? { apiKeys: savedKeys[id].apiKeys, activeApiKeyId: savedKeys[id].activeApiKeyId, keyRotation: savedKeys[id].keyRotation }
             : {}),
         };
@@ -2011,7 +2100,7 @@ export function createProviderService(
           } = {
             provider,
             baseURL: provider.settings?.baseURL,
-            headers: provider.headers ?? {},
+            headers: provider.headers ?? provider.settings?.headers ?? {},
             apiKey: model?.settings?.apiKey ?? provider.settings?.apiKey,
           };
           collectHeaders(target.headers);
@@ -2027,7 +2116,7 @@ export function createProviderService(
               if (credential?.type === "key") target.apiKey = credential.key;
               else target.skip = "Model metadata unavailable for this authentication method";
             }
-            if (typeof target.apiKey !== "string" || target.apiKey.startsWith("{")) target.apiKey = undefined;
+            target.apiKey = resolveProviderSecret(target.apiKey);
             if (target.apiKey) secrets.add(target.apiKey);
           } catch {
             target.skip = "Could not resolve provider authentication";
@@ -2040,6 +2129,7 @@ export function createProviderService(
     const results = new Map<string, CachedProviderMeta["result"]>();
     const matchingInventory = new Map<string, InventoryEntry>();
     const missingConfigured = new Map<string, Set<string>>();
+    let metadataChanged = false;
     let inventoryChanged = false;
     let historyChanged = false;
     let cursor = 0;
@@ -2137,6 +2227,10 @@ export function createProviderService(
               result = { status };
             }
           }
+          if (result.models && result.models !== previous?.result.models) {
+            remoteSources.set(id, source);
+            metadataChanged = true;
+          }
           metadataCache.set(id, { fingerprint: fp, time: Date.now(), result, history });
           results.set(id, result);
         }
@@ -2147,9 +2241,14 @@ export function createProviderService(
       if (!targets.some((t) => t.provider.id === id)) metadataCache.delete(id);
     }
 
+    if (metadataChanged) invalidateCatalogCache();
+    if (metadataChanged && !inventoryChanged && !historyChanged && host.model?.reload && observed) {
+      await withSelfReload(() => host.model!.reload!());
+    }
     if (inventoryChanged || historyChanged) {
       saveInventoryCache();
       invalidateCatalogCache();
+      await reloadHost(signal);
     }
     if (inventoryChanged) {
       invalidateProvidersCache();
@@ -2160,21 +2259,33 @@ export function createProviderService(
     const registry = cachedRegistryLinks();
     // Per-row endpoint info is resolved lazily by the inspector (endpointResolve);
     // shipping it for every row cost ~110B × N on every catalog fetch.
-    const catalogModels: RawModelLike[] = [...(inventoryChanged && host.model ? (await host.model.list()).data : models)];
+    const catalogModels: RawModelLike[] = [...((inventoryChanged || metadataChanged && observed) && host.model ? (await host.model.list()).data : models)];
     const withdrawn = new Set<string>();
     for (const [providerID, entry] of matchingInventory) {
       if (!entry.missing?.length || entry !== inventory.get(providerID)) continue;
-      const hostIDs = new Set(catalogModels.filter(m => m.providerID === providerID).map(m => m.id));
+      const hostIDs = new Set(catalogModels.filter(m => m.providerID === providerID && m.enabled !== false).map(m => m.id));
       for (const model of entry.missing) {
         const ref = JSON.stringify([providerID, model.id]);
         withdrawn.add(ref);
         if (!hostIDs.has(model.id)) catalogModels.push({ ...model, providerID, modelID: model.upstreamID });
       }
     }
+    const withdrawnRefs = new Set<string>();
+    for (const [providerID, entry] of matchingInventory) {
+      for (const model of entry.missing ?? []) withdrawnRefs.add(JSON.stringify([providerID, model.id]));
+    }
+    for (const [providerID, missing] of missingConfigured) {
+      for (const model of catalogModels) {
+        if (model.providerID === providerID && missing.has(fingerprint(model.modelID ?? model.id))) {
+          withdrawnRefs.add(JSON.stringify([providerID, model.id]));
+        }
+      }
+    }
     const rows = catalogModels
-      .filter((m: RawModelLike) => m.enabled !== false)
+      .filter((m: RawModelLike) => m.enabled !== false || withdrawnRefs.has(JSON.stringify([m.providerID, m.id])))
       .map((model: RawModelLike) => {
-        const remote = results.get(model.providerID)?.models?.get(model.id);
+        const byID = results.get(model.providerID)?.models;
+        const remote = byID?.get(model.modelID ?? model.id) ?? byID?.get(model.id);
         const linked = registry?.get(`${model.providerID}/${model.id}`);
         const metadata = linked && !remote?.canonical_model_id ? { id: model.id, ...remote, canonical_model_id: linked } : remote;
         const ref = JSON.stringify([model.providerID, model.id]);
@@ -2186,7 +2297,12 @@ export function createProviderService(
           { skipSelectionKey: input.compact, configured: configuredLimits.get(ref) },
         );
         const tier = tierBudget(model.modelID ?? model.id, model.providerID, providerByID.get(model.providerID)?.settings?.baseURL);
-        const limited = applyCatalogLimits(row, cachedLimitOverrides, tier);
+        const enriched = {
+          ...row,
+          price: registryPrices.has(ref) && row.price.source === "OpenCode catalog/config" ? { ...row.price, source: "models.dev (estimate)" } : row.price,
+          limit: registryLimits.has(ref) && !tier && !readLimits(remote).context ? { ...row.limit, contextSource: "models.dev" } : row.limit,
+        };
+        const limited = applyCatalogLimits(enriched, cachedLimitOverrides, tier);
         return withdrawn.has(ref) ||
           missingConfigured.get(model.providerID)?.has(fingerprint(model.modelID ?? model.id))
           ? { ...limited, missingFromProvider: true } : limited;
@@ -2258,6 +2374,7 @@ export function createProviderService(
   function configChanged(): void {
     invalidateCatalogCache();
     invalidateProvidersCache();
+    void track(loadConfiguredLimits().then(() => reloadHost(lifetime.signal))).catch(() => {});
     const recheck = () => {
       if (lifetime.signal.aborted) return;
       if (needsOwnershipProbe()) ownershipStale = true;
@@ -2294,6 +2411,7 @@ export function createProviderService(
   }
 
   return {
+    loadConfiguredLimits,
     transformProviders,
     transformIntegrations,
     transformModels,
@@ -2319,6 +2437,13 @@ export function createProviderService(
     start() {
       void store.getSettings().then(syncSettingsCache);
       watchConnections();
+      const before = cachedModelRegistry();
+      void track(getLookup(lifetime.signal).then(async () => {
+        if (!lifetime.signal.aborted && cachedModelRegistry() !== before && host.model?.reload) {
+          await withSelfReload(() => host.model!.reload!());
+          notifyEvent("catalogUpdated", { updatedAt: new Date().toISOString() });
+        }
+      })).catch(() => {});
       scheduleReconcile({ discover: true });
     },
     async dispose() {

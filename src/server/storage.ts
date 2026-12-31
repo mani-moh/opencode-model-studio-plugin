@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AAMatchPatch, ConfigScope, ProviderApiKeyHealth, ProviderApiKeySummary, ProviderKeyRotationMode, QuickTestRecord, SettingsUpdatePatch, StudioSettings, StyleClassificationResult, StyleTemplate, TokenLimits, VerificationHistoryEntry, VerificationRecord, VerificationProvenance } from "../shared/types.js";
 import { STYLE_PROBE_VERSION, STYLE_VECTOR_DIM, mergeStyleTemplate, normalizeModelKey } from "../shared/style-classifier.js";
 import { SEED_STYLE_TEMPLATES } from "../shared/style-seed-bank.js";
-import { classifyVerificationMismatch } from "../shared/verification.js";
+import { classifyVerificationMismatch, validSamples } from "../shared/verification.js";
 import { stringArray } from "../shared/verification-arrays.js";
 import { isEndpointMode, type ModelEndpointMode } from "../shared/endpoints.js";
 import { modelRef } from "../shared/explorer.js";
@@ -291,6 +291,43 @@ function provenance(value: unknown): VerificationProvenance | undefined {
   };
 }
 
+function evidence(raw: any, retain = false): VerificationRecord['evidence'] {
+  if (!raw || typeof raw.covered !== 'boolean' || !/^[a-f0-9]{64}$/.test(raw.sha256) ||
+      typeof raw.bankDate !== 'string' || raw.bankDate.length > 32 || !Number.isFinite(Date.parse(raw.bankDate)) ||
+      !Number.isInteger(raw.bankSize) || raw.bankSize < 1 || raw.bankSize > 2000 || ![0,1,2,3].includes(raw.valid)) return;
+  return {bankDate:raw.bankDate, bankSize:raw.bankSize, sha256:raw.sha256, covered:raw.covered, valid:raw.valid,
+    ...(typeof raw.secondLabel === 'string' ? {secondLabel:raw.secondLabel.slice(0,128)} : {}),
+    ...(Number.isFinite(raw.secondProbability) && raw.secondProbability >= 0 && raw.secondProbability <= 1 ? {secondProbability:raw.secondProbability} : {}),
+    ...(Number.isSafeInteger(raw.collectedAt) ? {collectedAt:raw.collectedAt} : {}),
+    ...(raw.resumed === true ? {resumed:true} : {}), ...(raw.rescored === true ? {rescored:true} : {}),
+    ...(retain && validSamples(raw.samples) && raw.samples.length === raw.valid ? {samples:raw.samples.map(({numbers,expected_count}: {numbers:number[];expected_count:number}) => ({numbers:[...numbers],expected_count}))} : {})};
+}
+
+function audit(raw: any): VerificationRecord['audit'] {
+  if (!raw || !['quick','both','deep','context','dubias','ccfp','style','resume','rescore'].includes(raw.mode) ||
+      !Number.isInteger(raw.requests) || raw.requests < 0 || raw.requests > 50 || !Array.isArray(raw.checks)) return;
+  return {mode:raw.mode, requests:raw.requests,
+    ...(Number.isSafeInteger(raw.inputTokens) && raw.inputTokens >= 0 ? {inputTokens:raw.inputTokens} : {}),
+    ...(Number.isSafeInteger(raw.outputTokens) && raw.outputTokens >= 0 ? {outputTokens:raw.outputTokens} : {}),
+    ...(['responses','chat-completions','host','anthropic-messages'].includes(raw.endpoint) ? {endpoint:raw.endpoint} : {}),
+    ...(typeof raw.credentialLabel === 'string' && /^(?:host|key [a-f0-9]{8})$/.test(raw.credentialLabel) ? {credentialLabel:raw.credentialLabel} : {}),
+    checks:raw.checks.slice(0,20).filter((c:any) => ['pass','warn','fail','unknown'].includes(c?.status) && typeof c.name === 'string' && typeof c.detail === 'string')
+      .map((c:any) => ({name:c.name.slice(0,48),status:c.status,detail:c.detail.slice(0,180)}))};
+}
+
+function scalarFields(raw: Record<string,unknown>, fields:string) {
+  const out:Record<string,unknown> = {};
+  for (const field of fields.split(' ')) {
+    const value = raw[field];
+    if (typeof value === 'string') out[field] = value.slice(0,240);
+    else if (value === null || typeof value === 'boolean' || Number.isFinite(value)) out[field] = value;
+  }
+  return out;
+}
+function styleSignals(raw:unknown) {
+  return scalarFields(isRecord(raw) ? raw : {},'jsonRawValid jsonFenced usesLatex usesCodeFence usesTypeHints claimedFamily');
+}
+
 function normalizeVerificationEntry(ref: string, raw: unknown): VerificationRecord | null {
   if (!isRecord(raw)) return null;
   let providerID = typeof raw.providerID === "string" ? raw.providerID : "";
@@ -325,13 +362,15 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
         .filter((h): h is Record<string, unknown> => isRecord(h) && typeof h.checkedAt === "number")
         .slice(0, HISTORY_LIMIT)
         .map((h) => ({
+          ...(evidence(h.evidence) ? {evidence:evidence(h.evidence)} : {}),
+          ...(audit(h.audit) ? {audit:audit(h.audit)} : {}),
           ...(provenance(h.provenance) ? { provenance: provenance(h.provenance) } : {}),
           checkedAt: h.checkedAt as number,
           label: typeof h.label === "string" ? h.label : null,
           probability: typeof h.probability === "number" && Number.isFinite(h.probability) ? h.probability : null,
           decision: typeof h.decision === "string" ? h.decision : null,
           mismatch:
-            h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence"
+            h.mismatch === 'family' || h.mismatch === 'unavailable' || h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence"
               ? h.mismatch
               : "unknown",
         }))
@@ -342,17 +381,25 @@ function normalizeVerificationEntry(ref: string, raw: unknown): VerificationReco
   const probability = typeof raw.probability === "number" && Number.isFinite(raw.probability) ? raw.probability : null;
   const decision = typeof raw.decision === "string" ? raw.decision : null;
   const topMatch = matches[0] && !INVALID_DUBIAS_LABELS.has(matches[0].label) ? matches[0] : (label ? { label, model: label, probability } : null);
-  const mismatch =
-    raw.mismatch === "match" || raw.mismatch === "mismatch" || raw.mismatch === "low_confidence"
-      ? raw.mismatch
-      : classifyVerificationMismatch({ id: modelID }, topMatch, decision);
-  const ccfp = isRecord(raw.ccfp) && typeof raw.ccfp.decision === "string"
-    ? ({ ...raw.ccfp, reasons: stringArray(raw.ccfp.reasons) } as unknown as VerificationRecord["ccfp"])
-    : undefined;
-  const style = isRecord(raw.style) && typeof raw.style.decision === "string" ? (raw.style as unknown as StyleClassificationResult) : undefined;
+  const bank = evidence(raw.evidence, true);
+  const mismatch = classifyVerificationMismatch({ id: modelID }, topMatch, decision, bank?.covered);
+  const cf = isRecord(raw.ccfp) ? raw.ccfp : undefined;
+  const st = isRecord(raw.style) ? raw.style : undefined;
+  const ccfp = cf && typeof cf.decision === 'string' ? {
+    ...scalarFields(cf, 'decision datasetVersion datasetUpdated claimedIdentity declaredIdentity estimatedCutoff capabilityScore capabilityPassed capabilityTotal knowledgePassed knowledgeTotal probesAnswered probesTotal durationMs checkedAt errorMessage'),
+    reasons:stringArray(cf.reasons).slice(0,12).map(r=>r.slice(0,240)),
+    outcomes:Array.isArray(cf.outcomes) ? cf.outcomes.filter(isRecord).slice(0,50).map(v=>scalarFields(v,'id kind passed date tier')) : [],
+  } as unknown as VerificationRecord['ccfp'] : undefined;
+  const style = st && typeof st.decision === 'string' ? {
+    ...scalarFields(st,'probeVersion decision topModel topDisplayName topSimilarity topProbability claimedSimilarity claimedInBank margin probesAnswered probesTotal durationMs checkedAt errorMessage'),
+    matches:Array.isArray(st.matches) ? st.matches.filter(isRecord).slice(0,10).map(v=>scalarFields(v,'id displayName family similarity probability providerSource')) : [],
+    signals:styleSignals(st.signals),
+    vector:Array.isArray(st.vector) && st.vector.length===STYLE_VECTOR_DIM && st.vector.every(Number.isFinite) ? st.vector : [],
+  } as unknown as StyleClassificationResult : undefined;
 
   return {
     ref,
+    ...(bank ? {evidence:bank} : {}), ...(audit(raw.audit) ? {audit:audit(raw.audit)} : {}),
     ...(provenance(raw.provenance) ? { provenance: provenance(raw.provenance) } : {}),
     providerID,
     modelID,
@@ -392,7 +439,7 @@ function normalizeStyleTemplate(raw: unknown): StyleTemplate | null {
     vector: raw.vector as number[],
     ...(typeof raw.intraSim === "number" && Number.isFinite(raw.intraSim) ? { intraSim: raw.intraSim } : { intraSim: null }),
     capturedAt: typeof raw.capturedAt === "number" && Number.isFinite(raw.capturedAt) ? raw.capturedAt : Date.now(),
-    ...(isRecord(raw.signals) ? { signals: raw.signals as unknown as StyleTemplate["signals"] } : {}),
+    ...(isRecord(raw.signals) ? { signals: styleSignals(raw.signals) as unknown as StyleTemplate["signals"] } : {}),
   };
 }
 
@@ -659,14 +706,14 @@ export class StudioStore {
           }
         }
       } catch {
-        // start empty on read failure
+        throw new Error('Verification history could not be read. No changes were saved.');
       }
     }
     this.verificationCache = loaded;
     return { ...loaded };
   }
 
-  private pruneAndPersist(records: Record<string, VerificationRecord>): Promise<void> {
+  private async pruneAndPersist(records: Record<string, VerificationRecord>): Promise<void> {
     const refs = Object.keys(records);
     if (refs.length > VERIFICATION_LIMIT) {
       refs.sort((a, b) => (records[a]?.checkedAt ?? 0) - (records[b]?.checkedAt ?? 0));
@@ -674,9 +721,8 @@ export class StudioStore {
         delete records[stale];
       }
     }
+    if (this.backend) await this.backend.set(VERIFICATION_KEY, records);
     this.verificationCache = records;
-    if (!this.backend) return Promise.resolve();
-    return this.backend.set(VERIFICATION_KEY, records).catch(() => {});
   }
 
   async saveVerification(ref: string, entry: Partial<VerificationRecord>): Promise<VerificationRecord> {
@@ -692,6 +738,8 @@ export class StudioStore {
 
       const prevHistory = prev?.history ?? [];
       const newHistItem: VerificationHistoryEntry = {
+        ...(normalized.evidence ? {evidence:evidence(normalized.evidence)} : {}),
+        ...(normalized.audit ? {audit:normalized.audit} : {}),
         ...(normalized.provenance ? { provenance: normalized.provenance } : {}),
         checkedAt: normalized.checkedAt,
         label: normalized.label,
@@ -735,12 +783,12 @@ export class StudioStore {
         await this.pruneAndPersist(records);
         return;
       }
-      this.verificationCache = {};
       if (this.backend?.remove) {
-        await this.backend.remove(VERIFICATION_KEY).catch(() => {});
+        await this.backend.remove(VERIFICATION_KEY);
       } else if (this.backend) {
-        await this.backend.set(VERIFICATION_KEY, {}).catch(() => {});
+        await this.backend.set(VERIFICATION_KEY, {});
       }
+      this.verificationCache = {};
     });
   }
 
@@ -954,6 +1002,38 @@ export class StudioStore {
       const summary = summarizeKeyBucket(bucket);
       const activeSlot = bucket.keys.find((k) => k.id === summary.activeApiKeyId);
       return { ...summary, activeKeyValue: activeSlot ? resolveSlotSecret(activeSlot) || null : null };
+    });
+  }
+
+  /**
+   * Adopt the credential currently used by OpenCode without requiring the user
+   * to re-enter it. This keeps the provider editor and the host credential
+   * store in sync while preserving any previously named keys.
+   */
+  async ensureProviderKey(
+    providerID: string,
+    apiKey: string,
+    label = "OpenCode active",
+  ): Promise<{
+    readonly activeApiKeyId: string | null;
+    readonly keyRotation: ProviderKeyRotationMode;
+    readonly apiKeys: ProviderApiKeySummary[];
+  }> {
+    return this.serialize(async () => {
+      const key = typeof apiKey === "string" ? apiKey.trim() : "";
+      if (!key || key.length > 4096 || CONTROL_CHARS.test(key)) throw new Error("Invalid API key value.");
+      const raw = await this.loadProviderKeysRaw();
+      const previous = raw[providerID];
+      const bucket: StoredProviderKeyBucket = previous
+        ? { activeId: previous.activeId, rotation: previous.rotation ?? "manual", keys: [...previous.keys] }
+        : { activeId: null, rotation: "manual", keys: [] };
+      const existing = bucket.keys.find((slot) => resolveSlotSecret(slot) === key);
+      const target = existing ?? this.buildSlot(label, key, Date.now());
+      if (!existing) bucket.keys.push(target);
+      const changed = !existing || bucket.activeId !== target.id;
+      bucket.activeId = target.id;
+      if (changed) await this.persistProviderKeys({ ...raw, [providerID]: bucket });
+      return summarizeKeyBucket(bucket);
     });
   }
 

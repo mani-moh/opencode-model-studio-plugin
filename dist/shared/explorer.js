@@ -1,3 +1,4 @@
+import { verificationVerdict } from "./verification.js";
 import { isConfirmedFreeModel } from "./verification.js";
 import aliasTable from "./aa-aliases.json" with { type: "json" };
 export const DEFAULT_BENCHMARK = "artificial_analysis_intelligence_index";
@@ -636,9 +637,9 @@ export function filterModels(models, filters = {}, favorites = [], workload = {}
             return false;
         if (filters.verification && verifications) {
             const rec = verifications[ref];
-            if (filters.verification === "verified" && !(rec?.label && Number.isFinite(rec.probability)))
+            if (filters.verification === "verified" && (!rec || verificationVerdict(rec).kind !== "exact"))
                 return false;
-            if (filters.verification === "mismatch" && rec?.mismatch !== "mismatch")
+            if (filters.verification === "mismatch" && (!rec || verificationVerdict(rec).kind !== "mismatch"))
                 return false;
             if (filters.verification === "unverified" && rec != null)
                 return false;
@@ -921,8 +922,8 @@ export function groupModelsByCanonical(models, workload = {}, benchmark = DEFAUL
         for (const r of routes)
             metricMap.set(r, metrics(r, workload, benchmark));
         routes.sort((a, b) => {
-            const av = verifications?.[modelRef(a)]?.mismatch === "match" ? 1 : 0;
-            const bv = verifications?.[modelRef(b)]?.mismatch === "match" ? 1 : 0;
+            const av = verifications?.[modelRef(a)] && verificationVerdict(verifications[modelRef(a)]).kind === "exact" ? 1 : 0;
+            const bv = verifications?.[modelRef(b)] && verificationVerdict(verifications[modelRef(b)]).kind === "exact" ? 1 : 0;
             if (av !== bv)
                 return bv - av;
             const ac = metricMap.get(a)?.taskCost;

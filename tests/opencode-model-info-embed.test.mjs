@@ -36,6 +36,10 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   let messageListener;
   let serverEventListener;
   const setModelCalls = [];
+  const opened = [];
+  const inApp = [];
+  let allowed = true;
+  let automationExpression = '';
   const rpcCalls = [];
   const ctx = {
     CreateSignal() {
@@ -46,6 +50,11 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
     },
     CreateEditor(initial = "") { const editor = { Text: () => initial, Version: () => 0, SetText() {} }; editors.push(editor); return editor; },
     GetService(name) {
+      if (name === 'Browser') return { OpenAsync: async () => ({ DevtoolsAsync: async (_method, params) => { automationExpression = params.expression; return { result: { value: { ok: true, submitted: true, button: 'Send' } } }; } }) };
+      if (name === 'Contracts') return { Use: contract => contract === 'browser' ? { Get: () => ({
+        canOpen: ref => allowed && ref.key === `${session.serverId}\n${session.id}`,
+        open: (ref, url) => inApp.push([ref.id, url]),
+      }) } : undefined };
       if (name === "Embeds") return {
         Available: () => true,
         async CreateAsync(options) { posted.push({ kind: "created", options }); return "embed-1"; },
@@ -70,7 +79,7 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
       if (name === "Composer") return { Active: () => true, Model: () => ({ providerId: "p", modelId: "m", name: "Model" }), SetModel: (...args) => setModelCalls.push(args) };
       if (name === "Layout") return { PanelState: () => "visible", OpenPanel() {} };
       if (name === "Dialog") return { ConfirmAsync: async () => true };
-      if (name === "System") return { CopyText() {} };
+      if (name === "System") return { CopyText() {}, OpenExternal(url) { opened.push(url); } };
       if (name === "Toast") return { Show() {} };
       throw new Error(`unexpected service ${name}`);
     },
@@ -87,6 +96,33 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   const second = registrations.panels[0].render(view, props);
   assert.equal(second.kind, "embed", "the embedded Studio should render when the host exposes embeds");
 
+  for (const site of ['gemini', 'muse', 'aistudio', 'chatgpt', 'other', '__proto__', 'https://example.com']) {
+    await messageListener('embed-1', { type: 'studio-request', id: 'open', method: 'openWebApp', input: { site, prompt: 'private' } });
+  }
+  assert.deepEqual(opened, ['https://gemini.google.com/app', 'https://muse.ai/', 'https://aistudio.google.com/', 'https://chatgpt.com/']);
+  const pane = (site, embed = 'embed-1') => messageListener(embed, { type: 'studio-request', id: 'pane', method: 'openWebPane', input: { site, sessionId: 's', prompt: 'private' } });
+  const sendTask = (directory = '/workspace') => messageListener('embed-1', { type: 'studio-request', id: 'task', method: 'rpc', input: { method: 'webTasks', input: { action: 'list' }, directory, server: 'server' } });
+  await sendTask();
+  assert.equal(rpcCalls.at(-1).method, 'webTasks');
+  await sendTask('/another');
+  await pane('gemini');
+  await pane('muse', 'closed-panel');
+  await pane('other');
+  await pane('https://example.com');
+  session.serverId = 'different';
+  await pane('muse');
+  await sendTask();
+  session.serverId = 'server';
+  session.directory = '/another';
+  await pane('muse');
+  await sendTask();
+  session.directory = '/workspace';
+  allowed = false;
+  await pane('chatgpt');
+  assert.deepEqual(inApp, [['s', 'https://gemini.google.com/app']]);
+  assert.equal(rpcCalls.filter(c => c.method === 'webTasks').length, 1);
+  assert.equal(opened.length, 4, 'never silently open an external browser');
+
   await messageListener("embed-1", { type: "studio-request", id: "r1", method: "rpc", input: { method: "providersList", input: {}, directory: "/workspace", server: "server" } });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(JSON.stringify(rpcCalls.at(-1)), JSON.stringify({ method: "providersList", input: {}, options: { directory: "/workspace", server: "server", timeout: 300 } }));
@@ -96,6 +132,15 @@ test("native OpenCode window bridges embedded Studio RPC and model selection", a
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(setModelCalls, [["q", "other", undefined]]);
   assert.equal(posted.at(-1).payload.result, true);
+
+  await messageListener("embed-1", { type: "studio-request", id: "auto", method: "automateWebPane", input: { site: "chatgpt", sessionId: "s", prompt: "Review this", submit: true } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(posted.at(-1).payload.result, /clicked/i);
+  assert.match(automationExpression, /buttons\[0\]\.click/);
+
+  await messageListener("embed-1", { type: "studio-request", id: "web", method: "hostCommand", input: { command: "web-tasks" } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(posted.some(m => m.payload?.type === "studio-host-command"));
 
   for (const invalid of [false, true]) {
     await messageListener("embed-1", { type: "studio-request", id: "r3", method: "rpc", input: { method: "catalog", input: { invalid } } });

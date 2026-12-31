@@ -1,13 +1,18 @@
 import { StudioRpc, rpc } from "../shared/rpc.js";
+import { createWebTasks } from "./web-tasks.js";
+import { receiverForLocation } from "./web-task-mcp.js";
 import { classifyVerificationMismatch } from "../shared/verification.js";
 import { ERROR_LABELS } from "../shared/quick-test.js";
 import { analysisIntegration, createAnalysis } from "./artificial-analysis.js";
 import { createProviderService } from "./provider-service.js";
-import { createCliLanguageModel } from "./cli-provider.js";
+import { createCliLanguageModel, resolveProviderSecret } from "./cli-provider.js";
+import { createCodexAcpLanguageModel } from "./codex-acp-provider.js";
 import { packageCliMode } from "../shared/endpoints.js";
-import { limitHttpHistory, limitSocketHistory } from "./long-history.js";
+import { createHistoryHooks, limitSocketHistory } from "./long-history.js";
 import { legacyEnvName } from "./secure.js";
 import { StudioStore, parseOptions } from "./storage.js";
+import { verificationTransport } from './verification-transport.js';
+import { publicEvidence } from './provider-evidence.js';
 export { rpc, StudioRpc };
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -187,8 +192,12 @@ const plugin = {
     id: "local-model-info",
     async setup(ctx) {
         const lifetime = new AbortController();
+        const checks = verificationTransport(ctx, lifetime.signal);
         const options = parseOptions(ctx.options);
         const store = new StudioStore(ctx.storage, options);
+        const directory = ctx.location?.directory ?? ctx.directory;
+        const webTasks = createWebTasks(ctx.storage, directory, ctx.location?.workspaceID);
+        let webTaskMcp;
         const analysis = createAnalysis(ctx);
         let emitRpcEvent;
         const aisdk = ctx.aisdk;
@@ -196,13 +205,43 @@ const plugin = {
             const mode = packageCliMode(event.model.package) ?? packageCliMode(event.package);
             if (!mode)
                 return;
-            const languageModel = (id) => createCliLanguageModel(mode, id ?? event.model.modelID ?? event.model.id, lifetime.signal);
+            const directCodexRoute = mode === "codex-cli" || mode === "codex-acp" ? async () => {
+                const options = event.options ?? {};
+                const optionBaseURL = typeof options.baseURL === "string" ? options.baseURL : undefined;
+                const optionApiKey = resolveProviderSecret(options.apiKey);
+                if (optionBaseURL && optionApiKey) {
+                    return { baseURL: optionBaseURL, apiKey: optionApiKey, headers: options.headers };
+                }
+                try {
+                    const listed = await ctx.provider?.list?.();
+                    const provider = listed?.data?.find((item) => item?.id === event.model.providerID);
+                    const settings = provider?.settings ?? provider?.options ?? {};
+                    const baseURL = typeof settings.baseURL === "string" ? settings.baseURL : optionBaseURL;
+                    const connection = await ctx.integration?.connection?.active?.(provider?.integrationID ?? event.model.providerID);
+                    const resolved = connection ? await ctx.integration?.connection?.resolve?.(connection) : undefined;
+                    const apiKey = resolveProviderSecret(resolved?.type === "key" ? resolved.key : settings.apiKey ?? options.apiKey);
+                    if (!baseURL || !apiKey)
+                        return undefined;
+                    return { baseURL, apiKey, headers: settings.headers ?? options.headers };
+                }
+                catch {
+                    return undefined;
+                }
+            } : undefined;
+            const languageModel = (id) => {
+                const providerID = event.model.providerID;
+                const modelID = id ?? event.model.modelID ?? event.model.id;
+                const routeID = mode !== "claude-cli" || modelID.startsWith(`${providerID}/`) ? modelID : `${providerID}/${modelID}`;
+                return mode === "codex-acp"
+                    ? createCodexAcpLanguageModel(routeID, lifetime.signal, directCodexRoute)
+                    : createCliLanguageModel(mode, routeID, lifetime.signal, undefined, directCodexRoute);
+            };
             event.sdk = Object.assign(languageModel, { languageModel });
         });
         const service = createProviderService(ctx, options, store, (name, data) => {
             emitRpcEvent?.(name, data);
         }, Boolean(aisdk));
-        const initialSettings = await store.getSettings();
+        const [initialSettings] = await Promise.all([store.getSettings(), service.loadConfiguredLimits()]);
         service.syncSettingsCache(initialSettings);
         service.syncModelEndpoints(await store.getModelEndpoints());
         await ctx.integration?.transform?.((editor) => {
@@ -217,9 +256,12 @@ const plugin = {
         });
         await ctx.provider?.transform?.((editor) => service.transformProviders(editor));
         await ctx.model?.transform?.((editor) => service.transformModels(editor));
-        await ctx.session?.hook?.("http.request", limitHttpHistory);
+        const history = createHistoryHooks();
+        await ctx.session?.hook?.("http.request", history.http);
+        await ctx.session?.hook?.("experimental.ws.handshake", history.handshake);
         await ctx.session?.hook?.("experimental.ws.send", limitSocketHistory);
         await ctx.tool?.transform?.((tools) => {
+            tools.add(webTasks.tool);
             tools.add({
                 name: "refresh-models",
                 description: "Re-discover models from every dynamic OpenAI-compatible provider and update the live model list. " +
@@ -299,8 +341,13 @@ const plugin = {
                     return { connected: false, status: "Could not save AA key. Check the key and try again." };
                 }
             },
+            verificationRoute: checks.route,
+            verificationCancel: ({ requestID }) => checks.cancel(requestID),
+            publicEvidence: (input) => publicEvidence(input, lifetime.signal),
             async generateText(input, context) {
                 const signal = context?.signal ? AbortSignal.any([lifetime.signal, context.signal]) : lifetime.signal;
+                if (input.verification || input.maxOutputTokens != null)
+                    return checks.generate(input, signal);
                 try {
                     const generate = ctx.experimental?.generate?.text ?? ctx.generate?.text;
                     if (typeof generate !== "function") {
@@ -412,6 +459,12 @@ const plugin = {
             },
             async verificationSave(input) {
                 const entry = { ...input.entry };
+                if (entry.provenance?.host === 'opencode' && entry.provenance.route && !entry.evidence?.rescored) {
+                    const route = await checks.route({ providerID: entry.providerID, modelID: entry.modelID, variant: entry.variant });
+                    if (!route.ok || route.routeFingerprint !== entry.provenance.route || input.ref !== JSON.stringify([entry.providerID, entry.modelID])) {
+                        return { ok: false, message: 'Verification route changed before save. Run a new check.' };
+                    }
+                }
                 if (!entry.mismatch && entry.modelID) {
                     entry.mismatch = classifyVerificationMismatch({ id: entry.modelID }, entry.matches?.[0] ?? null, entry.decision ?? null);
                 }
@@ -449,6 +502,10 @@ const plugin = {
                 const bank = await store.removeStyleTemplate(input.id);
                 return { ok: true, bank };
             },
+            async webTasks(input) {
+                const result = await webTasks.rpc(input, webTaskMcp?.sites ?? []);
+                return webTaskMcp ? { ...result, receiver: { sites: webTaskMcp.sites, port: webTaskMcp.port } } : result;
+            },
             async quickTestList() {
                 return { records: await store.listQuickTests() };
             },
@@ -482,8 +539,11 @@ const plugin = {
         if (ctx.provider?.transform && ctx.model?.transform) {
             service.start();
         }
+        if (ctx.storage)
+            webTaskMcp = await receiverForLocation(directory, ctx.location?.workspaceID, webTasks.connector);
         return async () => {
             lifetime.abort();
+            await webTaskMcp?.close();
             await cliHook?.dispose?.();
             await service.dispose();
         };

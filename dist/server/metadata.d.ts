@@ -42,6 +42,12 @@ export interface RawRemoteModel {
     };
     readonly [key: string]: unknown;
 }
+export declare function modelPrice(model: Pick<RawModelLike, "cost">, remote?: RawRemoteModel): {
+    input: number | null;
+    output: number | null;
+    currency: string | null;
+    source: string;
+};
 export declare function normalizeModel(model: RawModelLike, provider: {
     readonly name?: string;
     readonly settings?: {

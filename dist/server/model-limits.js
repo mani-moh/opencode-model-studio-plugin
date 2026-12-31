@@ -58,6 +58,9 @@ export function readLimits(raw) {
     if (!limits.output) {
         limits.output = positive(top.max_tokens, item.max_tokens, record(item.model_info).max_tokens);
     }
+    for (const key of ["context", "input", "output"])
+        if (limits[key] === undefined)
+            delete limits[key];
     return limits;
 }
 export function resolveLimits(...sources) {

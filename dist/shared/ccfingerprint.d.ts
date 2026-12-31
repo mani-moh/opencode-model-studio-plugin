@@ -47,7 +47,7 @@ export declare function evaluateCcfpCheck(rawAnswer: string, check: CcfpCheckRul
  * - 3 dated knowledge probes spanning 2024-10 -> 2026-02 -> latest 2026
  * - 4 tiered capability probes (1 Tier 1, 1 Tier 2, 2 Tier 3)
  */
-export declare function selectCcfpProbes(dataset: CcfpDataset): CcfpSelectedProbe[];
+export declare function selectCcfpProbes(dataset: CcfpDataset, expanded?: boolean): CcfpSelectedProbe[];
 export declare function scoreCcfpResponses(claimedModelId: string, dataset: CcfpDataset, probes: readonly CcfpSelectedProbe[], responses: Record<string, string>, meta?: {
     readonly durationMs?: number;
     readonly checkedAt?: number;

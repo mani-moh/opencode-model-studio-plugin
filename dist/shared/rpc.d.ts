@@ -148,17 +148,91 @@ export declare const StudioRpc: {
                 readonly type: "object";
             };
         };
+        readonly verificationRoute: {
+            readonly input: {
+                readonly type: "object";
+                readonly properties: {
+                    readonly providerID: {
+                        readonly type: "string";
+                    };
+                    readonly modelID: {
+                        readonly type: "string";
+                    };
+                    readonly variant: {
+                        readonly type: "string";
+                    };
+                };
+                readonly required: readonly ["providerID", "modelID"];
+                readonly additionalProperties: false;
+            };
+            readonly output: {
+                readonly type: "object";
+            };
+        };
+        readonly verificationCancel: {
+            readonly input: {
+                readonly type: "object";
+                readonly properties: {
+                    readonly requestID: {
+                        readonly type: "string";
+                        readonly maxLength: 80;
+                    };
+                };
+                readonly required: readonly ["requestID"];
+                readonly additionalProperties: false;
+            };
+            readonly output: {
+                readonly type: "object";
+            };
+        };
+        readonly publicEvidence: {
+            readonly input: {
+                readonly type: "object";
+                readonly properties: {
+                    readonly host: {
+                        readonly type: "string";
+                        readonly maxLength: 253;
+                    };
+                    readonly free: {
+                        readonly type: "boolean";
+                    };
+                };
+                readonly additionalProperties: false;
+            };
+            readonly output: {
+                readonly type: "object";
+            };
+        };
         readonly generateText: {
             readonly input: {
                 readonly properties: {
+                    readonly prompt: {
+                        readonly type: "string";
+                        readonly maxLength: 33000;
+                    };
+                    readonly verification: {
+                        readonly type: "object";
+                        readonly properties: {
+                            readonly probe: {
+                                readonly type: "string";
+                                readonly enum: readonly ["fingerprint", "capability", "style", "protocol", "tokenizer", "cache", "tool", "structured", "image", "context"];
+                            };
+                            readonly routeFingerprint: {
+                                readonly type: "string";
+                                readonly maxLength: 64;
+                            };
+                            readonly requestID: {
+                                readonly type: "string";
+                                readonly maxLength: 80;
+                            };
+                        };
+                        readonly required: readonly ["probe", "routeFingerprint"];
+                        readonly additionalProperties: false;
+                    };
                     readonly maxOutputTokens: {
                         readonly type: "integer";
                         readonly minimum: 1;
                         readonly maximum: 32;
-                    };
-                    readonly prompt: {
-                        readonly type: "string";
-                        readonly maxLength: 8192;
                     };
                     readonly model: {
                         readonly type: "object";
@@ -201,7 +275,7 @@ export declare const StudioRpc: {
                     };
                     readonly mode: {
                         readonly type: "string";
-                        readonly enum: readonly ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "claude-cli"];
+                        readonly enum: readonly ["auto", "provider-default", "responses", "chat-completions", "anthropic-messages", "codex-cli", "codex-acp", "claude-cli"];
                     };
                 };
                 readonly required: readonly ["providerID", "modelID", "mode"];
@@ -729,6 +803,97 @@ export declare const StudioRpc: {
                 };
                 readonly required: readonly ["id"];
                 readonly additionalProperties: false;
+            };
+            readonly output: {
+                readonly type: "object";
+            };
+        };
+        readonly webTasks: {
+            readonly input: {
+                type: string;
+                properties: {
+                    answer: {
+                        type: string;
+                        maxLength: number;
+                        minLength: number;
+                    };
+                    proposalID: {
+                        type: string;
+                        maxLength: number;
+                        minLength: number;
+                    };
+                    context: {
+                        type: string;
+                        additionalProperties: boolean;
+                        properties: {
+                            summary: {
+                                type: string;
+                                maxLength: number;
+                                minLength: number;
+                            };
+                            constraints: {
+                                type: string;
+                                maxLength: number;
+                                minLength: number;
+                            };
+                            expectedOutput: {
+                                type: string;
+                                maxLength: number;
+                                minLength: number;
+                            };
+                            excerpts: {
+                                type: string;
+                                maxItems: number;
+                                items: {
+                                    type: string;
+                                    additionalProperties: boolean;
+                                    properties: {
+                                        path: {
+                                            type: string;
+                                            maxLength: number;
+                                            minLength: number;
+                                        };
+                                        text: {
+                                            type: string;
+                                            maxLength: number;
+                                            minLength: number;
+                                        };
+                                    };
+                                    required: string[];
+                                };
+                            };
+                        };
+                    };
+                    automation: {
+                        type: string;
+                        enum: string[];
+                    };
+                    site: {
+                        type: string;
+                        enum: ("claude" | "gemini" | "deepseek" | "qwen" | "muse" | "mistral" | "grok" | "aistudio" | "chatgpt" | "perplexity" | "poe" | "copilot" | "huggingface" | "notebooklm" | "you" | "phind" | "other")[];
+                    };
+                    title: {
+                        type: string;
+                        maxLength: number;
+                        minLength: number;
+                    };
+                    prompt: {
+                        type: string;
+                        maxLength: number;
+                        minLength: number;
+                    };
+                    id: {
+                        type: string;
+                        maxLength: number;
+                        minLength: number;
+                    };
+                    action: {
+                        type: string;
+                        enum: string[];
+                    };
+                };
+                required: string[];
+                additionalProperties: boolean;
             };
             readonly output: {
                 readonly type: "object";

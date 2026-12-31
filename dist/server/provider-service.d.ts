@@ -51,6 +51,7 @@ export interface HostContextLike {
     };
 }
 export declare function createProviderService(host: HostContextLike, options: PluginOptionsSnapshot, store: StudioStore, emitEvent?: (name: "catalogUpdated" | "providersUpdated", data: Record<string, unknown>) => void, cliHookAvailable?: boolean): {
+    loadConfiguredLimits: () => Promise<void>;
     transformProviders: (editor: any) => void;
     transformIntegrations: (editor: any) => void;
     transformModels: (editor: any) => void;

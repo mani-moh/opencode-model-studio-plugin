@@ -1,9 +1,10 @@
 export declare const CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
 export declare const RESPONSES_PACKAGE = "@opencode/ai/providers/openai-compatible/responses";
 export declare const CODEX_CLI_PACKAGE = "aisdk:@hermes-model-studio/codex-cli";
+export declare const CODEX_ACP_PACKAGE = "aisdk:@hermes-model-studio/codex-acp";
 export declare const CLAUDE_CLI_PACKAGE = "aisdk:@hermes-model-studio/claude-cli";
 export type EndpointProtocol = "responses" | "chat-completions" | "anthropic-messages";
-export type CliEndpointMode = "codex-cli" | "claude-cli";
+export type CliEndpointMode = "codex-cli" | "codex-acp" | "claude-cli";
 export type EndpointEffective = EndpointProtocol | CliEndpointMode;
 export type ModelEndpointMode = EndpointProtocol | "auto" | "provider-default" | CliEndpointMode;
 export type CliAvailabilityStatus = "ready" | "unauthenticated" | "unavailable" | "unknown";
@@ -19,6 +20,9 @@ export interface ModelEndpointInfo {
     readonly source: "manual" | "configured" | "metadata" | "provider";
     readonly editable: boolean;
     readonly supportsCli?: boolean;
+    /** Codex CLI is only offered when the selected provider natively accepts Responses traffic. */
+    readonly supportsCodexCli?: boolean;
+    readonly supportsCodexAcp?: boolean;
     readonly cli?: Partial<Record<CliEndpointMode, CliEndpointStatus>>;
     readonly supportsAnthropic?: boolean;
 }
