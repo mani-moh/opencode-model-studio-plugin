@@ -44183,7 +44183,8 @@ function createProviderService(host, options, store, emitEvent, cliHookAvailable
     const selectedCli = packageCliMode(model.package);
     const originalPackage = selectedCli ? configuredPackage ?? providerPackage : model.package ?? providerPackage;
     const supportsCli = cliHookAvailable && (model.type === void 0 || model.type === "chat" || model.type === "language" || model.type === "text") && (!Array.isArray(model.capabilities?.output) || model.capabilities.output.includes("text"));
-    const supportsCodexCli = supportsCli && packageProtocol(providerPackage) === "responses";
+    const providerProtocol = packageProtocol(providerPackage);
+    const supportsCodexCli = supportsCli && (providerProtocol === "responses" || providerProtocol === "chat-completions");
     return {
       mode,
       effective: selectedCli ?? packageProtocol(model.package ?? providerPackage) ?? null,
@@ -44192,7 +44193,8 @@ function createProviderService(host, options, store, emitEvent, cliHookAvailable
       editable: packageProtocol(providerPackage) !== void 0 && packageProtocol(originalPackage) !== void 0,
       supportsCli,
       supportsCodexCli,
-      supportsCodexAcp: supportsCodexCli
+      supportsCodexAcp: supportsCodexCli,
+      codexResponsesAdvertised: providerProtocol === "responses" || detected === "responses"
     };
   }
   async function resolveModelEndpoint(input2) {
@@ -44237,7 +44239,7 @@ function createProviderService(host, options, store, emitEvent, cliHookAvailable
         return { ok: false, message: "CLI endpoint switching requires an OpenCode host with CLI routing and a text model." };
       }
       if ((input2.mode === "codex-cli" || input2.mode === "codex-acp") && !(input2.mode === "codex-cli" ? info?.supportsCodexCli : info?.supportsCodexAcp)) {
-        return { ok: false, message: "Codex routes require a provider configured for the OpenAI Responses API. Chat Completions providers are rejected to prevent protocol translation and provider-client mismatches." };
+        return { ok: false, message: "Codex routes require a text model on an OpenAI-compatible provider. Codex sends native Responses requests directly; unsupported upstream routes fail without protocol translation or fallback." };
       }
       const restore = input2.mode === "auto" && isCliEndpointMode(info?.mode);
       if (!model || !provider || !(isCliEndpointMode(input2.mode) || restore || info?.editable) || !host.model?.reload) {
