@@ -1,3 +1,4 @@
+import type { VerificationRecord } from '../shared/types.js';
 export declare function boundedText(response: Response, limit?: number): Promise<string>;
 type Target = {
     providerID: string;
@@ -25,6 +26,9 @@ export declare function verificationTransport(ctx: any, lifetime: AbortSignal): 
     } | {
         ok: false;
         message: string;
+    }>;
+    reviewRoutes: (records: Record<string, VerificationRecord>) => Promise<{
+        [x: string]: VerificationRecord;
     }>;
     generate: (input: Request, parent?: AbortSignal) => Promise<{
         ok: false;

@@ -27,7 +27,10 @@ export async function boundedText(response, limit = 2_000_000) {
     }
 }
 function decode(raw, responses, model, probe) {
-    let text = '', usage, toolName = '', args = '', reported, completed = false;
+    let text = '', usage, toolName = '', args = '', completed = false;
+    const reportedModels = new Set();
+    const toolCalls = new Set();
+    let streamConsistent;
     const sse = /^data:/m.test(raw);
     const frames = sse ? raw.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()) : [raw];
     for (const line of frames) {
@@ -38,7 +41,7 @@ function decode(raw, responses, model, probe) {
             return failure('incomplete');
         const data = frame.response ?? frame;
         if (typeof data.model === 'string')
-            reported = data.model;
+            reportedModels.add(data.model);
         usage = data.usage ?? usage;
         if (responses) {
             if (frame.type === 'response.output_text.delta')
@@ -47,11 +50,16 @@ function decode(raw, responses, model, probe) {
                 continue;
             completed = data.status === 'completed';
             const output = data.output ?? [];
-            text = output.flatMap((item) => item.content ?? []).filter((c) => c.type === 'output_text').map((c) => c.text).join('') || text;
-            const call = output.find((item) => item.type === 'function_call');
-            if (call) {
-                toolName = call.name;
-                args = call.arguments;
+            const finalText = output.flatMap((item) => item.content ?? []).filter((c) => c.type === 'output_text').map((c) => c.text).join('');
+            if (sse && text)
+                streamConsistent = text === finalText;
+            text = finalText || text;
+            for (const call of output.filter((item) => item.type === 'function_call')) {
+                toolCalls.add(toolCalls.size);
+                if (!toolName) {
+                    toolName = call.name;
+                    args = call.arguments;
+                }
             }
         }
         else {
@@ -59,10 +67,10 @@ function decode(raw, responses, model, probe) {
             const msg = choice?.delta ?? choice?.message;
             if (typeof msg?.content === 'string')
                 text += msg.content;
-            const call = msg?.tool_calls?.[0]?.function;
-            if (call) {
-                toolName += call.name ?? '';
-                args += call.arguments ?? '';
+            for (const [index, item] of (msg?.tool_calls ?? []).entries()) {
+                toolCalls.add(sse ? item.index ?? index : index);
+                toolName += item.function?.name ?? '';
+                args += item.function?.arguments ?? '';
             }
             if (choice?.finish_reason)
                 completed = ['stop', 'tool_calls'].includes(choice.finish_reason);
@@ -71,14 +79,17 @@ function decode(raw, responses, model, probe) {
     if (!completed || (!text && !toolName))
         return failure('incomplete');
     let tool = false;
-    if (probe === 'tool' && toolName === 'record_answer') {
+    if (probe === 'tool' && toolCalls.size === 1 && toolName === 'record_answer') {
         try {
             const obj = JSON.parse(args);
             tool = obj.answer === 17 && Object.keys(obj).length === 1;
         }
         catch { /* malformed call */ }
     }
-    return { ok: true, text, metrics: { tool, modelMatches: reported ? reported === model : undefined,
+    const modelMatches = reportedModels.size ? reportedModels.size === 1 && reportedModels.has(model) : undefined;
+    if (sse && reportedModels.size > 1)
+        streamConsistent = false;
+    return { ok: true, text, metrics: { tool, modelMatches, streamConsistent,
             inputTokens: count(usage?.input_tokens ?? usage?.prompt_tokens), completionTokens: count(usage?.output_tokens ?? usage?.completion_tokens),
             cachedTokens: count(usage?.input_tokens_details?.cached_tokens ?? usage?.prompt_tokens_details?.cached_tokens),
             totalTokens: count(usage?.total_tokens), outputLimitApplied: true } };
@@ -88,18 +99,31 @@ const tails = new Map();
 const cooldown = new Map();
 export function verificationTransport(ctx, lifetime) {
     const pending = new Map();
-    async function resolve(target) {
+    async function snapshot() {
+        const [models, providers] = await Promise.all([ctx.model.list(), ctx.provider.list()]);
+        const byModel = new Map();
+        for (const m of models.data)
+            byModel.set(JSON.stringify([m.providerID, m.id]), m);
+        const credentials = new Map();
+        return { byModel, providers: providers.data, credentials };
+    }
+    async function resolve(target, snapshotData) {
         const { providerID, variant } = target;
         const id = target.id ?? target.modelID;
-        const [models, providers] = await Promise.all([ctx.model.list(), ctx.provider.list()]);
-        const m = models.data.find((row) => row.providerID === providerID && row.id === id);
-        const p = providers.data.find((row) => row.id === providerID);
+        const { byModel, providers, credentials } = snapshotData ?? await snapshot();
+        const m = byModel.get(JSON.stringify([providerID, id]));
+        const p = providers.find((row) => row.id === providerID);
         if (!m || !p || !id)
             throw Error('Route unavailable');
         const settings = p.settings ?? p.options ?? {};
-        const connection = await ctx.integration?.connection?.active?.(p.integrationID ?? providerID);
-        const resolved = connection ? await ctx.integration.connection.resolve(connection) : undefined;
-        const key = connection ? (resolved?.type === 'key' ? resolved.key : undefined) : resolveProviderSecret(settings.apiKey);
+        if (!credentials.has(providerID))
+            credentials.set(providerID, (async () => {
+                const connection = await ctx.integration?.connection?.active?.(p.integrationID ?? providerID);
+                const resolved = connection ? await ctx.integration.connection.resolve(connection) : undefined;
+                const key = connection ? (resolved?.type === 'key' ? resolved.key : undefined) : resolveProviderSecret(settings.apiKey);
+                return { connection, key };
+            })());
+        const { connection, key } = await credentials.get(providerID);
         const pkg = m.package ?? p.package;
         const protocol = packageProtocol(pkg);
         const base = settings.baseURL;
@@ -123,6 +147,26 @@ export function verificationTransport(ctx, lifetime) {
         catch {
             return { ok: false, message: 'Selected provider route unavailable. Refresh the catalog.' };
         }
+    }
+    async function reviewRoutes(records) {
+        const reviewed = { ...records };
+        let catalog;
+        for (const [ref, record] of Object.entries(records)) {
+            const savedRoute = record.provenance?.routeFingerprint ?? record.provenance?.route;
+            if (!savedRoute)
+                continue;
+            let routeStale = true;
+            if (record.provenance?.host === 'opencode' && ref === JSON.stringify([record.providerID, record.modelID])) {
+                try {
+                    catalog ??= snapshot();
+                    const current = await resolve({ providerID: record.providerID, modelID: record.modelID, variant: record.variant }, await catalog);
+                    routeStale = current.info.routeFingerprint !== savedRoute;
+                }
+                catch { /* Keep unavailable routes historical. */ }
+            }
+            reviewed[ref] = { ...record, routeStale };
+        }
+        return reviewed;
     }
     async function dispatch(input, signal) {
         const { model: target, verification: binding, prompt } = input;
@@ -212,5 +256,5 @@ export function verificationTransport(ctx, lifetime) {
         tails.set(provider, tail);
         return job;
     }
-    return { route, generate, cancel: (id) => { pending.get(id)?.abort(); return { ok: true }; } };
+    return { route, reviewRoutes, generate, cancel: (id) => { pending.get(id)?.abort(); return { ok: true }; } };
 }

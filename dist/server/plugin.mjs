@@ -53498,6 +53498,17 @@ function evidence(raw, retain = false) {
 function audit(raw) {
   if (!raw || !["quick", "both", "deep", "context", "dubias", "ccfp", "style", "resume", "rescore"].includes(raw.mode) || !Number.isInteger(raw.requests) || raw.requests < 0 || raw.requests > 50 || !Array.isArray(raw.checks))
     return;
+  const probes = Array.isArray(raw.probes) ? raw.probes.slice(0, raw.requests).filter((probe2) => ["fingerprint", "capability", "style", "protocol", "tokenizer", "cache", "tool", "structured", "image", "context"].includes(probe2?.probe) && (probe2.status === "completed" || probe2.status === "failed")).map((probe2) => ({
+    probe: probe2.probe,
+    status: probe2.status,
+    ...Number.isSafeInteger(probe2.inputTokens) && probe2.inputTokens >= 0 ? { inputTokens: probe2.inputTokens } : {},
+    ...Number.isSafeInteger(probe2.outputTokens) && probe2.outputTokens >= 0 ? { outputTokens: probe2.outputTokens } : {},
+    ...Number.isSafeInteger(probe2.totalTokens) && probe2.totalTokens >= 0 ? { totalTokens: probe2.totalTokens } : {},
+    ...Number.isSafeInteger(probe2.cachedTokens) && probe2.cachedTokens >= 0 ? { cachedTokens: probe2.cachedTokens } : {},
+    ...typeof probe2.modelMatches === "boolean" ? { modelMatches: probe2.modelMatches } : {},
+    ...typeof probe2.streamConsistent === "boolean" ? { streamConsistent: probe2.streamConsistent } : {},
+    ...Number.isSafeInteger(probe2.elapsedMs) && probe2.elapsedMs >= 0 ? { elapsedMs: probe2.elapsedMs } : {}
+  })) : void 0;
   return {
     mode: raw.mode,
     requests: raw.requests,
@@ -53505,6 +53516,7 @@ function audit(raw) {
     ...Number.isSafeInteger(raw.outputTokens) && raw.outputTokens >= 0 ? { outputTokens: raw.outputTokens } : {},
     ...["responses", "chat-completions", "host", "anthropic-messages"].includes(raw.endpoint) ? { endpoint: raw.endpoint } : {},
     ...typeof raw.credentialLabel === "string" && /^(?:host|key [a-f0-9]{8})$/.test(raw.credentialLabel) ? { credentialLabel: raw.credentialLabel } : {},
+    ...probes?.length ? { probes } : {},
     checks: raw.checks.slice(0, 20).filter((c) => ["pass", "warn", "fail", "unknown"].includes(c?.status) && typeof c.name === "string" && typeof c.detail === "string").map((c) => ({ name: c.name.slice(0, 48), status: c.status, detail: c.detail.slice(0, 180) }))
   };
 }
@@ -53548,13 +53560,14 @@ function normalizeVerificationEntry(ref, raw) {
   })) : [];
   const history = Array.isArray(raw.history) ? raw.history.filter((h) => isRecord3(h) && typeof h.checkedAt === "number").slice(0, HISTORY_LIMIT).map((h) => ({
     ...evidence(h.evidence) ? { evidence: evidence(h.evidence) } : {},
+    ...h.staleDetector === true ? { staleDetector: true } : {},
     ...audit(h.audit) ? { audit: audit(h.audit) } : {},
     ...provenance(h.provenance) ? { provenance: provenance(h.provenance) } : {},
     checkedAt: h.checkedAt,
     label: typeof h.label === "string" ? h.label : null,
     probability: typeof h.probability === "number" && Number.isFinite(h.probability) ? h.probability : null,
     decision: typeof h.decision === "string" ? h.decision : null,
-    mismatch: h.mismatch === "family" || h.mismatch === "unavailable" || h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "low_confidence" ? h.mismatch : "unknown"
+    mismatch: h.mismatch === "family" || h.mismatch === "unavailable" || h.mismatch === "match" || h.mismatch === "mismatch" || h.mismatch === "inconsistent" || h.mismatch === "low_confidence" ? h.mismatch : "unknown"
   })) : [];
   const rawLabel = typeof raw.label === "string" ? raw.label : null;
   const label2 = rawLabel && !INVALID_DUBIAS_LABELS.has(rawLabel) ? rawLabel : null;
@@ -53897,9 +53910,13 @@ var StudioStore = class {
       if (!normalized)
         throw new Error("Invalid verification record");
       const prevHistory = prev?.history ?? [];
+      const summary2 = normalized.audit && { ...normalized.audit };
+      if (summary2)
+        delete summary2.probes;
       const newHistItem = {
+        ...normalized.staleDetector ? { staleDetector: true } : {},
         ...normalized.evidence ? { evidence: evidence(normalized.evidence) } : {},
-        ...normalized.audit ? { audit: normalized.audit } : {},
+        ...summary2 ? { audit: summary2 } : {},
         ...normalized.provenance ? { provenance: normalized.provenance } : {},
         checkedAt: normalized.checkedAt,
         label: normalized.label,
@@ -54333,7 +54350,10 @@ async function boundedText(response, limit = 2e6) {
   }
 }
 function decode3(raw, responses, model, probe2) {
-  let text2 = "", usage2, toolName = "", args2 = "", reported, completed = false;
+  let text2 = "", usage2, toolName = "", args2 = "", completed = false;
+  const reportedModels = /* @__PURE__ */ new Set();
+  const toolCalls = /* @__PURE__ */ new Set();
+  let streamConsistent;
   const sse = /^data:/m.test(raw);
   const frames = sse ? raw.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()) : [raw];
   for (const line of frames) {
@@ -54344,7 +54364,7 @@ function decode3(raw, responses, model, probe2) {
       return failure2("incomplete");
     const data = frame.response ?? frame;
     if (typeof data.model === "string")
-      reported = data.model;
+      reportedModels.add(data.model);
     usage2 = data.usage ?? usage2;
     if (responses) {
       if (frame.type === "response.output_text.delta")
@@ -54353,21 +54373,26 @@ function decode3(raw, responses, model, probe2) {
         continue;
       completed = data.status === "completed";
       const output2 = data.output ?? [];
-      text2 = output2.flatMap((item) => item.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text).join("") || text2;
-      const call = output2.find((item) => item.type === "function_call");
-      if (call) {
-        toolName = call.name;
-        args2 = call.arguments;
+      const finalText = output2.flatMap((item) => item.content ?? []).filter((c) => c.type === "output_text").map((c) => c.text).join("");
+      if (sse && text2)
+        streamConsistent = text2 === finalText;
+      text2 = finalText || text2;
+      for (const call of output2.filter((item) => item.type === "function_call")) {
+        toolCalls.add(toolCalls.size);
+        if (!toolName) {
+          toolName = call.name;
+          args2 = call.arguments;
+        }
       }
     } else {
       const choice = data.choices?.[0];
       const msg = choice?.delta ?? choice?.message;
       if (typeof msg?.content === "string")
         text2 += msg.content;
-      const call = msg?.tool_calls?.[0]?.function;
-      if (call) {
-        toolName += call.name ?? "";
-        args2 += call.arguments ?? "";
+      for (const [index, item] of (msg?.tool_calls ?? []).entries()) {
+        toolCalls.add(sse ? item.index ?? index : index);
+        toolName += item.function?.name ?? "";
+        args2 += item.function?.arguments ?? "";
       }
       if (choice?.finish_reason)
         completed = ["stop", "tool_calls"].includes(choice.finish_reason);
@@ -54376,16 +54401,20 @@ function decode3(raw, responses, model, probe2) {
   if (!completed || !text2 && !toolName)
     return failure2("incomplete");
   let tool = false;
-  if (probe2 === "tool" && toolName === "record_answer") {
+  if (probe2 === "tool" && toolCalls.size === 1 && toolName === "record_answer") {
     try {
       const obj = JSON.parse(args2);
       tool = obj.answer === 17 && Object.keys(obj).length === 1;
     } catch {
     }
   }
+  const modelMatches = reportedModels.size ? reportedModels.size === 1 && reportedModels.has(model) : void 0;
+  if (sse && reportedModels.size > 1)
+    streamConsistent = false;
   return { ok: true, text: text2, metrics: {
     tool,
-    modelMatches: reported ? reported === model : void 0,
+    modelMatches,
+    streamConsistent,
     inputTokens: count(usage2?.input_tokens ?? usage2?.prompt_tokens),
     completionTokens: count(usage2?.output_tokens ?? usage2?.completion_tokens),
     cachedTokens: count(usage2?.input_tokens_details?.cached_tokens ?? usage2?.prompt_tokens_details?.cached_tokens),
@@ -54397,18 +54426,31 @@ var tails = /* @__PURE__ */ new Map();
 var cooldown = /* @__PURE__ */ new Map();
 function verificationTransport(ctx, lifetime) {
   const pending = /* @__PURE__ */ new Map();
-  async function resolve(target) {
+  async function snapshot() {
+    const [models, providers] = await Promise.all([ctx.model.list(), ctx.provider.list()]);
+    const byModel = /* @__PURE__ */ new Map();
+    for (const m of models.data)
+      byModel.set(JSON.stringify([m.providerID, m.id]), m);
+    const credentials = /* @__PURE__ */ new Map();
+    return { byModel, providers: providers.data, credentials };
+  }
+  async function resolve(target, snapshotData) {
     const { providerID, variant } = target;
     const id = target.id ?? target.modelID;
-    const [models, providers] = await Promise.all([ctx.model.list(), ctx.provider.list()]);
-    const m = models.data.find((row) => row.providerID === providerID && row.id === id);
-    const p = providers.data.find((row) => row.id === providerID);
+    const { byModel, providers, credentials } = snapshotData ?? await snapshot();
+    const m = byModel.get(JSON.stringify([providerID, id]));
+    const p = providers.find((row) => row.id === providerID);
     if (!m || !p || !id)
       throw Error("Route unavailable");
     const settings = p.settings ?? p.options ?? {};
-    const connection = await ctx.integration?.connection?.active?.(p.integrationID ?? providerID);
-    const resolved = connection ? await ctx.integration.connection.resolve(connection) : void 0;
-    const key = connection ? resolved?.type === "key" ? resolved.key : void 0 : resolveProviderSecret(settings.apiKey);
+    if (!credentials.has(providerID))
+      credentials.set(providerID, (async () => {
+        const connection2 = await ctx.integration?.connection?.active?.(p.integrationID ?? providerID);
+        const resolved = connection2 ? await ctx.integration.connection.resolve(connection2) : void 0;
+        const key2 = connection2 ? resolved?.type === "key" ? resolved.key : void 0 : resolveProviderSecret(settings.apiKey);
+        return { connection: connection2, key: key2 };
+      })());
+    const { connection, key } = await credentials.get(providerID);
     const pkg = m.package ?? p.package;
     const protocol = packageProtocol(pkg);
     const base = settings.baseURL;
@@ -54434,6 +54476,26 @@ function verificationTransport(ctx, lifetime) {
     } catch {
       return { ok: false, message: "Selected provider route unavailable. Refresh the catalog." };
     }
+  }
+  async function reviewRoutes(records) {
+    const reviewed = { ...records };
+    let catalog;
+    for (const [ref, record4] of Object.entries(records)) {
+      const savedRoute = record4.provenance?.routeFingerprint ?? record4.provenance?.route;
+      if (!savedRoute)
+        continue;
+      let routeStale = true;
+      if (record4.provenance?.host === "opencode" && ref === JSON.stringify([record4.providerID, record4.modelID])) {
+        try {
+          catalog ??= snapshot();
+          const current = await resolve({ providerID: record4.providerID, modelID: record4.modelID, variant: record4.variant }, await catalog);
+          routeStale = current.info.routeFingerprint !== savedRoute;
+        } catch {
+        }
+      }
+      reviewed[ref] = { ...record4, routeStale };
+    }
+    return reviewed;
   }
   async function dispatch(input2, signal) {
     const { model: target, verification: binding, prompt } = input2;
@@ -54531,7 +54593,7 @@ function verificationTransport(ctx, lifetime) {
     tails.set(provider, tail);
     return job;
   }
-  return { route, generate, cancel: (id) => {
+  return { route, reviewRoutes, generate, cancel: (id) => {
     pending.get(id)?.abort();
     return { ok: true };
   } };
@@ -54991,13 +55053,14 @@ var plugin = {
         return result;
       },
       async verificationList() {
-        return { records: await store.listVerifications() };
+        return { records: await checks.reviewRoutes(await store.listVerifications()) };
       },
       async verificationSave(input2) {
         const entry = { ...input2.entry };
-        if (entry.provenance?.host === "opencode" && entry.provenance.route && !entry.evidence?.rescored) {
+        const routeFingerprint = entry.provenance?.routeFingerprint ?? entry.provenance?.route;
+        if (entry.provenance?.host === "opencode" && routeFingerprint && !entry.evidence?.rescored) {
           const route = await checks.route({ providerID: entry.providerID, modelID: entry.modelID, variant: entry.variant });
-          if (!route.ok || route.routeFingerprint !== entry.provenance.route || input2.ref !== JSON.stringify([entry.providerID, entry.modelID])) {
+          if (!route.ok || route.routeFingerprint !== routeFingerprint || input2.ref !== JSON.stringify([entry.providerID, entry.modelID])) {
             return { ok: false, message: "Verification route changed before save. Run a new check." };
           }
         }

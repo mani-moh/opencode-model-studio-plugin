@@ -16,13 +16,14 @@ export declare function classifyVerificationMismatch(model: {
 }, topMatch: VerificationMatch | null | undefined, decision: string | null | undefined, covered?: boolean): VerificationMismatch;
 /** A detector score is conditional on the bank. Require independent corroboration for green. */
 export declare function verificationVerdict(record: VerificationRecord): {
-    kind: "exact" | "mismatch" | "failed" | "unavailable" | "family" | "ambiguous" | "insufficient" | "downgrade" | "inconsistent" | "degraded";
-    label: "Strong exact match" | "Family match only" | "Ambiguous versions" | "Reference unavailable" | "Insufficient evidence" | "Possible downgrade" | "Inconsistent rounds" | "Cross-family mismatch" | "Capability discrepancy" | "Verification failed";
+    kind: "exact" | "mismatch" | "failed" | "unavailable" | "family" | "inconsistent" | "ambiguous" | "insufficient" | "downgrade" | "degraded" | "historical";
+    label: "Strong exact match" | "Family match only" | "Ambiguous versions" | "Reference unavailable" | "Insufficient evidence" | "Possible downgrade" | "Inconsistent rounds" | "Cross-family mismatch" | "Capability discrepancy" | "Verification failed" | "Historical route evidence";
     tone: "warn" | "success" | "danger";
 };
 /** Upper bound on probe dispatches including retries, and indicative token budgets. */
-export declare function verificationBudget(method: VerificationMethod, contextChars?: number): {
-    requests: 0 | 1 | 3 | 12 | 6 | 8 | 5 | 4 | 50;
+export declare function verificationBudget(method: VerificationMethod, contextChars?: number, contextSteps?: number): {
+    requests: number;
     inputTokens: number;
-    outputTokens: 0 | 256 | 768 | 16640 | 45056 | 16384 | 20480 | 3072 | 4096;
+    outputTokens: number;
 };
+export declare function monitorCanContinue(record: VerificationRecord): boolean;
