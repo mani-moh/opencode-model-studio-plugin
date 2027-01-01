@@ -125,6 +125,7 @@ const verdicts = {
     inconsistent: ["Inconsistent rounds", "warn"], mismatch: ["Cross-family mismatch", "danger"],
     degraded: ["Capability discrepancy", "warn"], failed: ["Verification failed", "danger"],
     historical: ["Historical route evidence", "warn"],
+    preparation: ["Check did not start", "warn"],
 };
 function verdict(kind) {
     const [label, tone] = verdicts[kind];
@@ -135,6 +136,8 @@ export function verificationVerdict(record) {
     const { evidence, matches, decision, ccfp } = record;
     if (record.routeStale)
         return verdict("historical");
+    if (decision === 'failed' && record.errorStage === 'preparation')
+        return verdict('preparation');
     if (decision === "failed" || record.lastErrorStage || (!record.label && ccfp?.decision === "failed"))
         return verdict("failed");
     if (evidence?.covered === false)

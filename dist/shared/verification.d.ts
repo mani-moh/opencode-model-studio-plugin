@@ -16,8 +16,8 @@ export declare function classifyVerificationMismatch(model: {
 }, topMatch: VerificationMatch | null | undefined, decision: string | null | undefined, covered?: boolean): VerificationMismatch;
 /** A detector score is conditional on the bank. Require independent corroboration for green. */
 export declare function verificationVerdict(record: VerificationRecord): {
-    kind: "exact" | "mismatch" | "failed" | "unavailable" | "family" | "inconsistent" | "ambiguous" | "insufficient" | "downgrade" | "degraded" | "historical";
-    label: "Strong exact match" | "Family match only" | "Ambiguous versions" | "Reference unavailable" | "Insufficient evidence" | "Possible downgrade" | "Inconsistent rounds" | "Cross-family mismatch" | "Capability discrepancy" | "Verification failed" | "Historical route evidence";
+    kind: "exact" | "mismatch" | "failed" | "unavailable" | "family" | "inconsistent" | "ambiguous" | "insufficient" | "downgrade" | "degraded" | "historical" | "preparation";
+    label: "Strong exact match" | "Family match only" | "Ambiguous versions" | "Reference unavailable" | "Insufficient evidence" | "Possible downgrade" | "Inconsistent rounds" | "Cross-family mismatch" | "Capability discrepancy" | "Verification failed" | "Historical route evidence" | "Check did not start";
     tone: "warn" | "success" | "danger";
 };
 /** Upper bound on probe dispatches including retries, and indicative token budgets. */
